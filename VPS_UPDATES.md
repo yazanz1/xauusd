@@ -19,7 +19,7 @@
 
 ## 2026-12-07 — TIMING_LOG + POLL_SEC=1 + MANAGE_SEC
 
-- Commit: _(למלא אחרי commit)_
+- Commit: `f355e79`
 - מדידת זמנים: `bot_events` `kind=timing` (סבב >1 שנ׳ או אחרי פתיחה) עם `fetch_new_ms` / `preopen_ms` / `order_ms` / `lock_ms` / `exit_sync_ms` / `other_ms` / `n_queries`. עמודות `bot_seen_at` / `bot_order_sent_at` / `bot_filled_at` ב־`wick_strategy`.
 - `POLL_SEC` ברירת מחדל **1**; `MANAGE_SEC` ברירת מחדל **1** (נעילה/sync בנפרד; סבב ניהול מניב לכניסות אם הגיע tick).
 - `HOUSEKEEP_SEC` ברירת מחדל **60**: gann / statics / orphans תמיד, גם בלי פוזיציה. `run_manage_cycle` = רק fetch_open + lock + sync.
