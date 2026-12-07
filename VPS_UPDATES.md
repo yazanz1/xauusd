@@ -17,6 +17,18 @@
 
 ---
 
+## 2026-12-07 — TIMING_LOG + POLL_SEC=1 + MANAGE_SEC
+
+- Commit: _(למלא אחרי commit)_
+- מדידת זמנים: `bot_events` `kind=timing` (סבב >1 שנ׳ או אחרי פתיחה) עם `fetch_new_ms` / `preopen_ms` / `order_ms` / `lock_ms` / `exit_sync_ms` / `other_ms` / `n_queries`. עמודות `bot_seen_at` / `bot_order_sent_at` / `bot_filled_at` ב־`wick_strategy`.
+- `POLL_SEC` ברירת מחדל **1**; `MANAGE_SEC` ברירת מחדל **1** (נעילה/sync בנפרד; סבב ניהול מניב לכניסות אם הגיע tick).
+- `HOUSEKEEP_SEC` ברירת מחדל **60**: gann / statics / orphans תמיד, גם בלי פוזיציה. `run_manage_cycle` = רק fetch_open + lock + sync.
+- כשאין פוזיציות פתוחות: בכל שנייה רק שאילתת כניסות; housekeeping כל דקה.
+- `bot_seen_at` / `bot_order_sent_at` נשמרים בזיכרון ונכתבים ב־UPDATE יחד עם fill (או עם skip/defer/fail) — בלי כתיבה לפני `order_send`.
+- `mt5_disconnect` / `mt5_reconnect` ב־`bot_events`; `retcode=10018` Market closed — `mt5_error` + בלי retry (משאירים `copied_at`).
+- **לא** השתנו: slip, לוט, 40/30, לוגיקת יציאה (מלבד 10018).
+- **VPS:** `git pull` + restart watchdog/bot. אופציונלי ב־`.env`: `POLL_SEC=1`, `MANAGE_SEC=1`, `HOUSEKEEP_SEC=60`, `TIMING_LOG=1`. SQL: `sql/wick_bot_timing_columns.sql` (כבר הוחל על הפרויקט). חזרה: `POLL_SEC=5`.
+
 ## 2026-11-27 — לוג עמיד + 10029 + timeouts + bot_events (סעיף 9)
 
 - Commit: `793d224`

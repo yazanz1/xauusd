@@ -1,6 +1,6 @@
 # Memory — xaubot
 
-עודכן לאחרונה: 2026-11-27 (לוג / 10029 / timeouts / bot_events)
+עודכן לאחרונה: 2026-12-07 (TIMING_LOG + POLL_SEC=1 + MANAGE_SEC)
 
 זה קובץ הזיכרון החי של האסטרטגיה. בכל שיפור — לעדכן כאן **ואת** `STRATEGY.md`.
 
@@ -8,7 +8,7 @@
 
 - העתקת איתותים מ-`wick_strategy` ל-MT5 (VPS/מקומי); `MAGIC=260860`
 - `active_filters()` תמיד `[]` — סינון כניסה ב־Pine בלבד (`STRATEGY` ב־`.env` לא משפיע)
-- סריקה כל `POLL_SEC` (ברירת מחדל 5 שניות), מיד בהפעלה; לוג עלייה: `wick table=… magic=… filters=[]` + `===== Bot start … commit=… =====` + `Resume open trades: N`
+- סריקת כניסות כל `POLL_SEC` (ברירת מחדל **1** שנ׳); ניהול נעילה/sync כל `MANAGE_SEC` (ברירת מחדל 1); housekeeping (gann/statics/orphans) כל `HOUSEKEEP_SEC` (ברירת מחדל 60). במנוחה — שאילתת אותות + housekeep לפי הטיימר. לוג עלייה: `wick table=…` + `Bot start` + `Resume open trades: N`
 - איתות חדש: `open` + אין `mt5_ticket` + אין `copied_at`
 - כניסה בשוק: long=BUY, short=SELL עם SL/TP מהשורה
 - נפח: `LOT_SIZE × lot_mult` (חסר / לא תקין / 0 → 1; תקרה 1, רצפה 0.05). `LOT_SIZE` ב־`.env` לא משתנה
@@ -24,6 +24,7 @@
 - יתומים: פוזיציית MAGIC 260860 בלי שורה במעקב → לוג ORPHAN (לא סוגר)
 - סטטיסטיקה יומית מ־`wick_strategy` → `gold_statics`
 - לוג: `logs/bot.log` (סיבוב חצות, 14 יום); `httpx` שקט; אירועים חשובים → `bot_events` (תור ברקע, ניקוי >30 יום)
+- מדידת זמנים (`TIMING_LOG=1`): `bot_events` `timing` + עמודות `bot_seen_at` / `bot_order_sent_at` / `bot_filled_at`; `mt5_disconnect`/`mt5_reconnect`; 10018 בלי retry
 - Timeouts: Supabase/HTTP 10s אמיתי; MT5 בלי threads — רק WARNING אם איטי (`MT5_SLOW_WARN_SEC`); `bot_events` ברקע (5s insert, drop אם התור מלא); `Slow cycle` אם סבב >15s; watchdog כותב `age=`+`StaleSec` ו־`restart` ל־`bot_events`
 
 ## נקודת חיתוך — 2026-09-21

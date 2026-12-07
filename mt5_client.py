@@ -243,6 +243,17 @@ class MT5Client:
         info = api.terminal_info()
         return bool(info and info.trade_allowed)
 
+    def terminal_connected(self) -> bool:
+        """True when the terminal reports a live broker link (not just a local API attach)."""
+        api = _require_mt5()
+        info = api.terminal_info()
+        if info is None:
+            return False
+        # `connected` is the broker socket; fall back to trade_allowed if missing.
+        if hasattr(info, "connected"):
+            return bool(info.connected)
+        return bool(getattr(info, "trade_allowed", False))
+
     def ensure_algo_trading(self, *, retries: int = 3) -> bool:
         """Turn on the MT5 Algo Trading toolbar button if it is off."""
         api = _require_mt5()

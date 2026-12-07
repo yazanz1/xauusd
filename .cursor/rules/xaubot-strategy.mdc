@@ -7,9 +7,9 @@ alwaysApply: true
 
 This project copies `wick_strategy` (+60) signals from Supabase (`pcieshmxxwplaodkrqet`) into MT5 (local or Windows VPS). MAGIC `260860`.
 
-Current rules (2026-11-27):
+Current rules (2026-12-07):
 
-- Poll every `POLL_SEC` seconds (default 5). Immediate scan on startup.
+- Poll new entries every `POLL_SEC` seconds (default **1**). Manage lock/sync every `MANAGE_SEC` (default **1**), yielding to entry checks if due. Idle: only the pending-signals query. Housekeep (gann/statics/orphans) every `HOUSEKEEP_SEC` (default **60**), always.
 - Startup log: `wick table=wick_strategy magic=260860 filters=[]` plus `===== Bot start … commit=… =====` and `Resume open trades: N`.
 - New signal = `status=open`, `mt5_ticket` null, and `copied_at` null. Market order only: long=BUY, short=SELL.
 - `TABLE=wick_strategy`, `MAGIC=260860` (breakout was gold_trades / 260831 — recover from git history if needed).
@@ -27,7 +27,8 @@ Current rules (2026-11-27):
 - `deal.time` → UTC with whole-hour offset from `tick.time`, cached when tick stale. Refuse close without OUT deal for that position.
 - ORPHAN log for MAGIC positions outside track (do not auto-close).
 - After Israel 00:05, daily aggregates from `wick_strategy` → `gold_statics`. Gann → `gann_levels` (no opens from those rows).
-- Logging: `logs/bot.log` (TimedRotatingFileHandler midnight, 14 days); `httpx`/`httpcore` at WARNING; key events → `bot_events` (background thread + queue, `put_nowait` drop if full, insert timeout 5s, purge >30d). Watchdog: dated `logs/stderr_*.log`, restart line includes `age=` + `StaleSec`, emits `restart` to `bot_events`.
+- Logging: `logs/bot.log` (TimedRotatingFileHandler midnight, 14 days); `httpx`/`httpcore` at WARNING; key events → `bot_events` (background thread + queue, `put_nowait` drop if full, insert timeout 5s, purge >30d). Timing: `TIMING_LOG` (default on) emits `kind=timing` when cycle >1s or an open happened; columns `bot_seen_at` / `bot_order_sent_at` / `bot_filled_at`. Watchdog: dated `logs/stderr_*.log`, restart line includes `age=` + `StaleSec`, emits `restart` to `bot_events`.
+- `retcode=10018` Market closed: set `mt5_error`, keep `copied_at`, no retry. Broker disconnect → `mt5_disconnect` / `mt5_reconnect` events.
 - Timeouts: real HTTP only — Supabase `SUPABASE_TIMEOUT_SEC` (default 10). MT5 is not wrapped in threads; `call_timed` only WARNs if slower than `MT5_SLOW_WARN_SEC` (default 15). Slow cycle WARNING if poll > `SLOW_CYCLE_SEC` (default 15).
 
 ## When the strategy changes

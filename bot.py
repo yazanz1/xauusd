@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,85 @@ EXIT_REASONS = {
 }
 
 log = logging.getLogger("xaubot")
+
+# Active cycle stats for _sb_call query counting (single-threaded bot).
+_active_timing: "CycleTiming | None" = None
+
+
+@dataclass
+class CycleTiming:
+    fetch_new_ms: float = 0.0
+    preopen_ms: float = 0.0
+    order_ms: float = 0.0
+    lock_ms: float = 0.0
+    exit_sync_ms: float = 0.0
+    n_queries: int = 0
+    opened: bool = False
+    # In-memory: open copied rows we still manage (avoids Supabase when idle).
+    # Not part of bot_events payload.
+
+    def data(self, total_ms: float) -> dict[str, Any]:
+        known = (
+            self.fetch_new_ms
+            + self.preopen_ms
+            + self.order_ms
+            + self.lock_ms
+            + self.exit_sync_ms
+        )
+        other = max(0.0, total_ms - known)
+        return {
+            "total_ms": round(total_ms, 1),
+            "fetch_new_ms": round(self.fetch_new_ms, 1),
+            "preopen_ms": round(self.preopen_ms, 1),
+            "order_ms": round(self.order_ms, 1),
+            "lock_ms": round(self.lock_ms, 1),
+            "exit_sync_ms": round(self.exit_sync_ms, 1),
+            "other_ms": round(other, 1),
+            "n_queries": self.n_queries,
+        }
+
+
+@dataclass
+class Mt5LinkWatch:
+    """Track broker disconnect / reconnect for bot_events."""
+
+    disconnected: bool = False
+    since: float | None = None
+    attempt: int = 0
+
+    def note_down(self) -> None:
+        if not self.disconnected:
+            self.disconnected = True
+            self.since = time.monotonic()
+            self.attempt = 1
+            bot_events.emit(
+                "WARNING",
+                "mt5_disconnect",
+                "MT5 broker link down",
+                data={"attempt": self.attempt},
+            )
+        else:
+            self.attempt += 1
+            bot_events.emit(
+                "WARNING",
+                "mt5_disconnect",
+                "MT5 broker link still down",
+                data={"attempt": self.attempt},
+            )
+
+    def note_up(self) -> None:
+        if not self.disconnected:
+            return
+        dur = (time.monotonic() - self.since) if self.since is not None else 0.0
+        bot_events.emit(
+            "INFO",
+            "mt5_reconnect",
+            f"MT5 broker link restored after {dur:.1f}s",
+            data={"down_sec": round(dur, 1), "attempts": self.attempt},
+        )
+        self.disconnected = False
+        self.since = None
+        self.attempt = 0
 
 
 def env(name: str, default: str | None = None) -> str:
@@ -113,6 +193,9 @@ def connect_supabase() -> Client:
 
 def _sb_call(name: str, fn):
     """Run a Supabase call; on timeout/network error log WARNING and re-raise."""
+    global _active_timing
+    if _active_timing is not None:
+        _active_timing.n_queries += 1
     try:
         return fn()
     except Exception as exc:
@@ -132,6 +215,22 @@ def _sb_call(name: str, fn):
                 data={"op": name, "error": str(exc)[:300]},
             )
         raise
+
+
+def _is_market_closed(result: Any) -> bool:
+    ret = getattr(result, "retcode", None)
+    if ret == 10018:
+        return True
+    blob = f"{getattr(result, 'error', '')} {getattr(result, 'comment', '')}".lower()
+    return "market closed" in blob or "retcode=10018" in blob
+
+
+def _is_no_network(result: Any) -> bool:
+    ret = getattr(result, "retcode", None)
+    if ret == 10031:
+        return True
+    blob = f"{getattr(result, 'error', '')} {getattr(result, 'comment', '')}".lower()
+    return "10031" in blob or "network connection" in blob
 
 
 def fetch_new_signals(db: Client) -> list[dict[str, Any]]:
@@ -161,7 +260,24 @@ def fetch_trade_by_id(db: Client, trade_id: str) -> dict[str, Any] | None:
     return rows[0] if rows else None
 
 
-def finalize_skip_signal(db: Client, trade: dict[str, Any], reason: str) -> None:
+def _attach_bot_seen(
+    trade: dict[str, Any],
+    payload: dict[str, Any],
+    seen_at: str | None,
+) -> dict[str, Any]:
+    """Add bot_seen_at only if the row does not already have it (no overwrite)."""
+    if seen_at and not trade.get("bot_seen_at"):
+        payload = {**payload, "bot_seen_at": seen_at}
+    return payload
+
+
+def finalize_skip_signal(
+    db: Client,
+    trade: dict[str, Any],
+    reason: str,
+    *,
+    bot_seen_at: str | None = None,
+) -> None:
     """Mark signal handled without opening: copied_at set, ticket stays null.
 
     Does not overwrite an existing mt5_error that already explains another skip.
@@ -172,6 +288,7 @@ def finalize_skip_signal(db: Client, trade: dict[str, Any], reason: str) -> None
     existing = (trade.get("mt5_error") or "").strip()
     if not existing:
         payload["mt5_error"] = reason[:500]
+    payload = _attach_bot_seen(trade, payload, bot_seen_at)
     _sb_call(
         "finalize_skip_signal",
         lambda: db.table(TABLE)
@@ -198,15 +315,16 @@ def same_bar_open(db: Client, trade: dict[str, Any]) -> bool:
     if not entry_time or direction not in ("long", "short") or not trade_id:
         return False
     try:
-        result = (
-            db.table(TABLE)
+        result = _sb_call(
+            "same_bar_open",
+            lambda: db.table(TABLE)
             .select("id")
             .eq("entry_time", entry_time)
             .eq("direction", direction)
             .not_.is_("mt5_ticket", "null")
             .neq("id", trade_id)
             .limit(1)
-            .execute()
+            .execute(),
         )
         return bool(result.data)
     except Exception as exc:
@@ -327,7 +445,15 @@ def stops_distance_ok(mt5: MT5Client, symbol: str, side: str, price: float, sl: 
     return (sl - price) >= min_dist and (price - tp) >= min_dist
 
 
-def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
+def open_signal(
+    db: Client,
+    mt5: MT5Client,
+    trade: dict[str, Any],
+    *,
+    timing: CycleTiming | None = None,
+    link_watch: Mt5LinkWatch | None = None,
+) -> bool:
+    """Attempt to open one signal. Returns True if an MT5 position was opened."""
     symbol = os.getenv("MT5_SYMBOL", "XAUUSD")
     lot_size = env_float("LOT_SIZE", 0.01)
     max_age = env_float("MAX_AGE_SEC", 180)
@@ -342,12 +468,17 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
     signal_entry = to_float(trade.get("entry"))
     trade_id = trade["id"]
 
+    # In-memory first sight — written only with a later DB update (never alone before send).
+    seen_at = None if trade.get("bot_seen_at") else iso(utcnow())
+
     if direction not in ("long", "short"):
-        finalize_skip_signal(db, trade, f"invalid direction: {direction}")
-        return
+        finalize_skip_signal(
+            db, trade, f"invalid direction: {direction}", bot_seen_at=seen_at
+        )
+        return False
     if stop is None or tp is None:
-        finalize_skip_signal(db, trade, "missing stop or tp")
-        return
+        finalize_skip_signal(db, trade, "missing stop or tp", bot_seen_at=seen_at)
+        return False
 
     ctx = {
         "now": parse_ts(trade.get("created_at")) or utcnow(),
@@ -355,19 +486,31 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
     }
     filt = run_filters(trade, active_filters(), context=ctx)
     if not filt.allowed:
-        finalize_skip_signal(db, trade, filt.reason or "filter blocked")
-        return
+        finalize_skip_signal(
+            db, trade, filt.reason or "filter blocked", bot_seen_at=seen_at
+        )
+        return False
 
     if not signal_age_ok(trade, max_age):
-        finalize_skip_signal(db, trade, f"signal too old (> {max_age}s)")
-        return
+        finalize_skip_signal(
+            db, trade, f"signal too old (> {max_age}s)", bot_seen_at=seen_at
+        )
+        return False
 
     # Temporary deferrals: write mt5_error only — leave copied_at null so retry works.
     open_now = len(mt5.positions(symbol=symbol, magic=MAGIC))
     if open_now >= max_open:
-        update_trade(db, trade_id, {"mt5_error": f"max open positions reached ({max_open})"})
+        update_trade(
+            db,
+            trade_id,
+            _attach_bot_seen(
+                trade,
+                {"mt5_error": f"max open positions reached ({max_open})"},
+                seen_at,
+            ),
+        )
         log.warning("Defer %s: max open %s (copied_at stays null)", trade_id, max_open)
-        return
+        return False
 
     side = "buy" if direction == "long" else "sell"
     max_slip = slip_cap(signal_entry, stop, max_slip_usd, slip_stop_frac)
@@ -376,21 +519,33 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
         update_trade(
             db,
             trade_id,
-            {
-                "mt5_error": (
-                    f"slip {slip:.2f} > max {max_slip:.2f} "
-                    f"(cap=min({max_slip_usd:.2f}, {slip_stop_frac:.0%}×|entry-stop|); "
-                    f"live={live}, signal={signal_entry})"
-                )
-            },
+            _attach_bot_seen(
+                trade,
+                {
+                    "mt5_error": (
+                        f"slip {slip:.2f} > max {max_slip:.2f} "
+                        f"(cap=min({max_slip_usd:.2f}, {slip_stop_frac:.0%}×|entry-stop|); "
+                        f"live={live}, signal={signal_entry})"
+                    )
+                },
+                seen_at,
+            ),
         )
         log.warning("Defer %s: slip %.2f > %.2f (copied_at stays null)", trade_id, slip, max_slip)
-        return
+        return False
 
     if not stops_distance_ok(mt5, symbol, side, live, stop, tp):
-        update_trade(db, trade_id, {"mt5_error": "SL/TP too close for broker stops level"})
+        update_trade(
+            db,
+            trade_id,
+            _attach_bot_seen(
+                trade,
+                {"mt5_error": "SL/TP too close for broker stops level"},
+                seen_at,
+            ),
+        )
         log.warning("Defer %s: stops too close (copied_at stays null)", trade_id)
-        return
+        return False
 
     open_locked = False
     open_sl = stop
@@ -400,12 +555,15 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
         preopen_mode = "block"
 
     if preopen_enabled:
+        t_pre = time.monotonic()
         pre = preopen_check(
             trade,
             mt5,
             symbol=symbol,
             fetch_by_id=lambda tid, _db=db: fetch_trade_by_id(_db, tid),
         )
+        if timing is not None:
+            timing.preopen_ms += (time.monotonic() - t_pre) * 1000.0
         if pre.trade is not None:
             trade = pre.trade
             stop = to_float(trade.get("orig_stop")) or to_float(trade.get("stop")) or stop
@@ -430,8 +588,10 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
                     data={"result": pre.result, "mode": "shadow"},
                 )
             else:
-                finalize_skip_signal(db, trade, pre.reason or pre.result)
-                return
+                finalize_skip_signal(
+                    db, trade, pre.reason or pre.result, bot_seen_at=seen_at
+                )
+                return False
         elif pre.result == "OPEN_LOCKED" and preopen_mode == "block":
             lock_sl = pre.lock_sl
             if lock_sl is None:
@@ -442,11 +602,15 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
                 tick_now = mt5.tick(symbol)
                 bid_now, ask_now = float(tick_now.bid), float(tick_now.ask)
                 if direction == "long" and bid_now <= lock_sl:
-                    finalize_skip_signal(db, trade, "skip: lock already passed")
-                    return
+                    finalize_skip_signal(
+                        db, trade, "skip: lock already passed", bot_seen_at=seen_at
+                    )
+                    return False
                 if direction == "short" and ask_now >= lock_sl:
-                    finalize_skip_signal(db, trade, "skip: lock already passed")
-                    return
+                    finalize_skip_signal(
+                        db, trade, "skip: lock already passed", bot_seen_at=seen_at
+                    )
+                    return False
                 # Distance for placing SL uses fill side (ask for buy / bid for sell).
                 price_now = ask_now if direction == "long" else bid_now
                 min_dist = float(mt5.min_stop_distance(symbol))
@@ -506,13 +670,17 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
         update_trade(
             db,
             trade_id,
-            {
-                "mt5_error": (
-                    f"DRY_RUN would {side} {symbol} lots={volume} live={live} "
-                    f"sl={open_sl} tp={tp} slip={slip:.2f}"
-                    + (" open_locked=1" if open_locked else "")
-                )
-            },
+            _attach_bot_seen(
+                trade,
+                {
+                    "mt5_error": (
+                        f"DRY_RUN would {side} {symbol} lots={volume} live={live} "
+                        f"sl={open_sl} tp={tp} slip={slip:.2f}"
+                        + (" open_locked=1" if open_locked else "")
+                    )
+                },
+                seen_at,
+            ),
         )
         log.info(
             "DRY_RUN %s %s live=%s sl=%s tp=%s slip=%.2f open_locked=%s",
@@ -524,12 +692,16 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
             slip,
             open_locked,
         )
-        return
+        return False
 
     if not claim_signal(db, trade_id):
         log.info("Skip %s: already claimed by another worker", trade_id)
-        return
+        return False
 
+    # In memory until the post-fill (or failure) write — never a standalone UPDATE.
+    order_sent_at = None if trade.get("bot_order_sent_at") else iso(utcnow())
+
+    t_ord = time.monotonic()
     result = mt5.open_market(
         symbol,
         side,
@@ -539,20 +711,52 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
         comment=f"wick:{trade_id[:8]}",
         magic=MAGIC,
     )
+    if timing is not None:
+        timing.order_ms += (time.monotonic() - t_ord) * 1000.0
+
+    def _fail_payload(base: dict[str, Any]) -> dict[str, Any]:
+        out = _attach_bot_seen(trade, base, seen_at)
+        if order_sent_at and not trade.get("bot_order_sent_at"):
+            out["bot_order_sent_at"] = order_sent_at
+        return out
+
     if not result.ok:
-        err = (result.error or result.comment)[:500]
+        err = (result.error or result.comment or "")[:500]
+        if _is_no_network(result) and link_watch is not None:
+            link_watch.note_down()
+        if _is_market_closed(result):
+            # Keep claim (copied_at) — no retry while market is closed.
+            update_trade(
+                db,
+                trade_id,
+                _fail_payload({"mt5_error": err or "retcode=10018 Market closed"}),
+            )
+            log.error("Open aborted %s — market closed, no retry: %s", trade_id, err)
+            bot_events.emit(
+                "ERROR",
+                "error",
+                f"market closed: {err}",
+                trade_id=str(trade_id),
+                data={"error": err, "retcode": getattr(result, "retcode", None)},
+            )
+            return False
         # Release claim so fetch_new_signals can retry (copied_at must stay null).
-        update_trade(db, trade_id, {"mt5_error": err, "copied_at": None})
+        update_trade(
+            db,
+            trade_id,
+            _fail_payload({"mt5_error": err, "copied_at": None}),
+        )
         log.error("Open failed %s — released claim: %s", trade_id, err)
         bot_events.emit(
             "ERROR",
             "error",
             f"open failed: {err}",
             trade_id=str(trade_id),
-            data={"error": err},
+            data={"error": err, "retcode": getattr(result, "retcode", None)},
         )
-        return
+        return False
 
+    filled_at = iso(utcnow())
     ticket = int(result.ticket or 0)
     fill_price = result.price
     if fill_price is None:
@@ -565,6 +769,7 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
         "copied_at": iso(utcnow()),
         "mt5_error": None,
         "mt5_fill_price": fill_price,
+        "bot_filled_at": filled_at,
         "stop": result.sl if result.sl is not None else open_sl,
         "tp": result.tp if result.tp is not None else tp,
         "bot_lock_state": "locked" if open_locked else "none",
@@ -572,12 +777,18 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
         "bot_lock_pend_bar_time": None,
         "orig_stop": stop,
     }
+    payload = _attach_bot_seen(trade, payload, seen_at)
+    if order_sent_at and not trade.get("bot_order_sent_at"):
+        payload["bot_order_sent_at"] = order_sent_at
     try:
         update_trade(db, trade_id, payload)
     except Exception:
         # Columns may be missing until SQL migrations run.
         for key in (
             "mt5_fill_price",
+            "bot_filled_at",
+            "bot_seen_at",
+            "bot_order_sent_at",
             "bot_lock_state",
             "bot_lock_sl",
             "bot_lock_pend_bar_time",
@@ -586,6 +797,9 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
             payload.pop(key, None)
         update_trade(db, trade_id, payload)
         log.warning("optional columns missing — apply sql/wick_bot_lock_columns.sql")
+
+    if timing is not None:
+        timing.opened = True
 
     log.info(
         "Opened %s %s ticket=%s volume=%s fill=%s sl=%s tp=%s open_locked=%s",
@@ -612,6 +826,7 @@ def open_signal(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
             "volume": result.volume,
         },
     )
+    return True
 
 
 def history_deals_for(mt5: MT5Client, ticket: int, _copied_at: Any = None):
@@ -661,7 +876,14 @@ def _opened_ago_sec(trade: dict[str, Any], pos: Any = None) -> float | None:
     return max(0.0, (utcnow() - when).total_seconds())
 
 
-def sync_trade(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
+def sync_trade(
+    db: Client,
+    mt5: MT5Client,
+    trade: dict[str, Any],
+    *,
+    timing: CycleTiming | None = None,
+    link_watch: Mt5LinkWatch | None = None,
+) -> None:
     ticket = int(trade["mt5_ticket"])
     pos = mt5.get_position(ticket)
     dry_run = env_bool("DRY_RUN", False)
@@ -677,6 +899,7 @@ def sync_trade(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
             and pine_ago > pine_exit_sec
             and (opened_ago is None or opened_ago >= pine_exit_sec)
         ):
+            t_ex = time.monotonic()
             try:
                 tick = mt5.tick(symbol)
                 bid, ask = float(tick.bid), float(tick.ask)
@@ -710,9 +933,15 @@ def sync_trade(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
                 log.info("DRY_RUN would PINE_EXIT_SYNC close ticket=%s", ticket)
                 floating = round(float(pos.profit + pos.swap), 2)
                 update_trade(db, trade["id"], {"mt5_profit": floating})
+                if timing is not None:
+                    timing.exit_sync_ms += (time.monotonic() - t_ex) * 1000.0
                 return
 
             result = mt5.safe_close_position(ticket)
+            if timing is not None:
+                timing.exit_sync_ms += (time.monotonic() - t_ex) * 1000.0
+            if _is_no_network(result) and link_watch is not None:
+                link_watch.note_down()
             if (result.error or "") == "frozen_retry":
                 # 10029: leave position; broker may close via SL — retry next poll.
                 floating = round(float(pos.profit + pos.swap), 2)
@@ -726,6 +955,15 @@ def sync_trade(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
                 )
                 return
             if not result.ok:
+                # 10031: retry next poll without sticky mt5_error (same idea as 10029).
+                if _is_no_network(result):
+                    floating = round(float(pos.profit + pos.swap), 2)
+                    update_trade(db, trade["id"], {"mt5_profit": floating})
+                    log.warning(
+                        "PINE_EXIT_SYNC network down ticket=%s — retry next poll",
+                        ticket,
+                    )
+                    return
                 log.error(
                     "PINE_EXIT_SYNC close failed ticket=%s retcode=%s comment=%r error=%s",
                     ticket,
@@ -845,15 +1083,85 @@ def sync_trade(db: Client, mt5: MT5Client, trade: dict[str, Any]) -> None:
     )
 
 
-def run_cycle(db: Client, mt5: MT5Client, *, last_step: list[str] | None = None) -> None:
+def _emit_timing_if_needed(timing: CycleTiming, total_ms: float, *, timing_log: bool) -> None:
+    if not timing_log:
+        return
+    if total_ms < 1000.0 and not timing.opened:
+        return
+    bot_events.emit(
+        "INFO",
+        "timing",
+        f"cycle {total_ms:.0f}ms queries={timing.n_queries} opened={int(timing.opened)}",
+        data=timing.data(total_ms),
+    )
+
+
+def run_entry_cycle(
+    db: Client,
+    mt5: MT5Client,
+    *,
+    timing: CycleTiming,
+    link_watch: Mt5LinkWatch,
+    last_step: list[str] | None = None,
+) -> int:
+    """Fetch new signals (one query) and open. Returns number of successful opens."""
+
     def step(name: str) -> None:
         if last_step is not None:
             last_step[0] = name
 
-    step("ensure_connected")
-    if not mt5.ensure_connected():
-        log.error("Skipping cycle: MT5 is not connected")
-        return
+    step("fetch_new_signals")
+    t0 = time.monotonic()
+    try:
+        new_signals = fetch_new_signals(db)
+    except Exception:
+        log.exception("fetch_new_signals failed — continuing cycle")
+        new_signals = []
+    timing.fetch_new_ms += (time.monotonic() - t0) * 1000.0
+
+    if new_signals:
+        log.info("New signals: %s", len(new_signals))
+    else:
+        log.debug("New signals: 0")
+
+    opened = 0
+    for trade in new_signals:
+        step(f"open:{trade.get('id')}")
+        try:
+            if open_signal(
+                db,
+                mt5,
+                trade,
+                timing=timing,
+                link_watch=link_watch,
+            ):
+                opened += 1
+        except Exception:
+            log.exception("Failed to open trade %s", trade.get("id"))
+            bot_events.emit(
+                "ERROR",
+                "error",
+                "exception while opening",
+                trade_id=str(trade.get("id")) if trade.get("id") else None,
+            )
+            try:
+                update_trade(db, trade["id"], {"mt5_error": "exception while opening, see bot log"})
+            except Exception:
+                log.exception("Could not write mt5_error for %s", trade.get("id"))
+    return opened
+
+
+def run_housekeep_cycle(
+    db: Client,
+    mt5: MT5Client,
+    *,
+    last_step: list[str] | None = None,
+) -> None:
+    """Gann / daily statics / orphan scan — independent of open positions."""
+
+    def step(name: str) -> None:
+        if last_step is not None:
+            last_step[0] = name
 
     step("gann")
     try:
@@ -867,29 +1175,32 @@ def run_cycle(db: Client, mt5: MT5Client, *, last_step: list[str] | None = None)
     except Exception:
         log.exception("Daily statics sync failed")
 
-    step("fetch_new_signals")
+    step("orphans")
     try:
-        new_signals = fetch_new_signals(db)
+        check_orphans(db, mt5)
     except Exception:
-        log.exception("fetch_new_signals failed — continuing cycle")
-        new_signals = []
-    log.info("New signals: %s", len(new_signals))
-    for trade in new_signals:
-        step(f"open:{trade.get('id')}")
-        try:
-            open_signal(db, mt5, trade)
-        except Exception:
-            log.exception("Failed to open trade %s", trade.get("id"))
-            bot_events.emit(
-                "ERROR",
-                "error",
-                "exception while opening",
-                trade_id=str(trade.get("id")) if trade.get("id") else None,
-            )
-            try:
-                update_trade(db, trade["id"], {"mt5_error": "exception while opening, see bot log"})
-            except Exception:
-                log.exception("Could not write mt5_error for %s", trade.get("id"))
+        log.exception("Orphan position check failed")
+    step("housekeep_done")
+
+
+def run_manage_cycle(
+    db: Client,
+    mt5: MT5Client,
+    *,
+    timing: CycleTiming,
+    link_watch: Mt5LinkWatch,
+    entry_due: Any,
+    run_entry_now: Any,
+    last_step: list[str] | None = None,
+) -> int:
+    """Lock / pine_exit_sync / sync open tickets. Yields to entry when due.
+
+    Returns current open-copied count after the pass.
+    """
+
+    def step(name: str) -> None:
+        if last_step is not None:
+            last_step[0] = name
 
     step("fetch_open_copied")
     try:
@@ -897,20 +1208,33 @@ def run_cycle(db: Client, mt5: MT5Client, *, last_step: list[str] | None = None)
     except Exception:
         log.exception("fetch_open_copied failed — continuing cycle")
         open_copied = []
-    log.info("Open copied trades: %s", len(open_copied))
+    log.debug("Open copied trades: %s", len(open_copied))
     dry_run = env_bool("DRY_RUN", False)
+
     for trade in open_copied:
+        # Prefer entry checks if a poll tick is due (manage must not starve opens).
+        if entry_due() and run_entry_now is not None:
+            run_entry_now()
+
         tid = trade.get("id")
         step(f"lock:{tid}")
         try:
+            t_lock = time.monotonic()
             trade = manage_lock(
                 trade,
                 mt5,
                 update_trade=lambda tid_, payload, _db=db: update_trade(_db, tid_, payload),
                 dry_run=dry_run,
             )
+            timing.lock_ms += (time.monotonic() - t_lock) * 1000.0
             step(f"sync:{tid}")
-            sync_trade(db, mt5, trade)
+            sync_trade(
+                db,
+                mt5,
+                trade,
+                timing=timing,
+                link_watch=link_watch,
+            )
         except Exception:
             log.exception("Failed to sync/lock trade %s", tid)
             bot_events.emit(
@@ -921,24 +1245,51 @@ def run_cycle(db: Client, mt5: MT5Client, *, last_step: list[str] | None = None)
                 ticket=int(trade["mt5_ticket"]) if trade.get("mt5_ticket") else None,
             )
 
-    step("orphans")
-    try:
-        check_orphans(db, mt5)
-    except Exception:
-        log.exception("Orphan position check failed")
     step("done")
+    return len(open_copied)
+
+
+def run_cycle(db: Client, mt5: MT5Client, *, last_step: list[str] | None = None) -> None:
+    """Backward-compatible full cycle (tests / manual). Prefer split loops in main()."""
+    timing = CycleTiming()
+    link = Mt5LinkWatch()
+    global _active_timing
+    _active_timing = timing
+    try:
+        if last_step is not None:
+            last_step[0] = "ensure_connected"
+        if not mt5.ensure_connected():
+            log.error("Skipping cycle: MT5 is not connected")
+            return
+        run_entry_cycle(db, mt5, timing=timing, link_watch=link, last_step=last_step)
+        run_manage_cycle(
+            db,
+            mt5,
+            timing=timing,
+            link_watch=link,
+            entry_due=lambda: False,
+            run_entry_now=None,
+            last_step=last_step,
+        )
+        run_housekeep_cycle(db, mt5, last_step=last_step)
+    finally:
+        _active_timing = None
 
 
 def main() -> None:
+    global _active_timing  # query-count / timing context for _sb_call
     load_dotenv()
     bot_dir = Path(__file__).resolve().parent
     setup_logging(bot_dir)
     commit = git_commit_short(bot_dir)
     log.info(bot_start_banner(commit))
 
-    poll_sec = env_float("POLL_SEC", 5)
+    poll_sec = env_float("POLL_SEC", 1)
+    manage_sec = env_float("MANAGE_SEC", 1)
+    housekeep_sec = env_float("HOUSEKEEP_SEC", 60)
     dry_run = env_bool("DRY_RUN", False)
     slow_cycle_sec = env_float("SLOW_CYCLE_SEC", 15.0)
+    timing_log = env_bool("TIMING_LOG", True)
 
     db = connect_supabase()
     bot_events.start(db)
@@ -970,65 +1321,179 @@ def main() -> None:
         log.exception("Could not read stops_level for %s", symbol)
     log.info("wick table=%s magic=%s filters=[]", TABLE, MAGIC)
     log.info(
-        "Bot started. poll=%ss dry_run=%s lot=%s symbol=%s",
+        "Bot started. poll=%ss manage=%ss housekeep=%ss dry_run=%s lot=%s "
+        "symbol=%s timing_log=%s",
         poll_sec,
+        manage_sec,
+        housekeep_sec,
         dry_run,
         env_float("LOT_SIZE", 0.01),
         symbol,
+        timing_log,
     )
 
     # Resume: open copied trades continue lock/sync after restart.
     try:
-        resume_n = len(fetch_open_copied(db))
+        open_count = len(fetch_open_copied(db))
     except Exception:
-        resume_n = -1
+        open_count = 0
         log.exception("Resume open trades count failed")
-    log.info("Resume open trades: %s", resume_n if resume_n >= 0 else "?")
+    log.info("Resume open trades: %s", open_count)
     bot_events.emit(
         "INFO",
         "start",
-        f"commit={commit} resume_open={resume_n}",
-        data={"commit": commit, "poll_sec": poll_sec, "resume_open": resume_n},
+        f"commit={commit} resume_open={open_count}",
+        data={
+            "commit": commit,
+            "poll_sec": poll_sec,
+            "manage_sec": manage_sec,
+            "housekeep_sec": housekeep_sec,
+            "resume_open": open_count,
+        },
     )
+
+    link_watch = Mt5LinkWatch()
+    next_entry = time.monotonic()
+    next_manage = time.monotonic()
+    next_housekeep = time.monotonic()
 
     try:
         while True:
-            log.info("Scan started")
+            now = time.monotonic()
             try:
                 mt5 = session.ensure()
             except MT5Error as exc:
                 log.error("MT5 session lost: %s", exc)
+                link_watch.note_down()
                 bot_events.emit("ERROR", "error", f"MT5 session lost: {exc}")
                 time.sleep(poll_sec)
                 continue
-            last_step = ["start"]
-            t0 = time.monotonic()
+
+            # Broker socket health (separate from Python API attach).
             try:
-                run_cycle(db, mt5, last_step=last_step)
+                if mt5.terminal_connected():
+                    link_watch.note_up()
+                else:
+                    link_watch.note_down()
             except Exception:
-                log.exception("run_cycle crashed at step=%s", last_step[0])
-                bot_events.emit(
-                    "ERROR",
-                    "error",
-                    f"run_cycle crashed step={last_step[0]}",
-                    data={"step": last_step[0]},
-                )
-            elapsed = time.monotonic() - t0
-            if elapsed > slow_cycle_sec:
-                log.warning(
-                    "Slow cycle %.1fs step=%s",
-                    elapsed,
-                    last_step[0],
-                )
-                bot_events.emit(
-                    "WARNING",
-                    "slow_cycle",
-                    f"Slow cycle {elapsed:.1f}s step={last_step[0]}",
-                    data={"sec": round(elapsed, 2), "step": last_step[0]},
-                )
-            # Local heartbeat for watchdog: fresh only after a completed cycle.
+                link_watch.note_down()
+
+            did_work = False
+            last_step = ["start"]
+
+            def entry_due() -> bool:
+                return time.monotonic() >= next_entry
+
+            def do_entry() -> None:
+                nonlocal next_entry, open_count, did_work
+                global _active_timing
+                timing = CycleTiming()
+                _active_timing = timing
+                t0 = time.monotonic()
+                try:
+                    if not mt5.ensure_connected():
+                        log.error("Skipping entry cycle: MT5 is not connected")
+                        link_watch.note_down()
+                        return
+                    opened = run_entry_cycle(
+                        db,
+                        mt5,
+                        timing=timing,
+                        link_watch=link_watch,
+                        last_step=last_step,
+                    )
+                    if opened:
+                        open_count += opened
+                    did_work = True
+                except Exception:
+                    log.exception("entry cycle crashed at step=%s", last_step[0])
+                    bot_events.emit(
+                        "ERROR",
+                        "error",
+                        f"entry cycle crashed step={last_step[0]}",
+                        data={"step": last_step[0]},
+                    )
+                finally:
+                    total_ms = (time.monotonic() - t0) * 1000.0
+                    _emit_timing_if_needed(timing, total_ms, timing_log=timing_log)
+                    if total_ms / 1000.0 > slow_cycle_sec:
+                        log.warning("Slow entry cycle %.1fs step=%s", total_ms / 1000.0, last_step[0])
+                        bot_events.emit(
+                            "WARNING",
+                            "slow_cycle",
+                            f"Slow entry cycle {total_ms/1000.0:.1f}s step={last_step[0]}",
+                            data={"sec": round(total_ms / 1000.0, 2), "step": last_step[0]},
+                        )
+                    _active_timing = None
+                    next_entry = time.monotonic() + poll_sec
+
+            if entry_due():
+                do_entry()
+
+            if open_count > 0 and time.monotonic() >= next_manage:
+                timing = CycleTiming()
+                _active_timing = timing
+                t0 = time.monotonic()
+                try:
+                    if not mt5.ensure_connected():
+                        log.error("Skipping manage cycle: MT5 is not connected")
+                        link_watch.note_down()
+                    else:
+                        open_count = run_manage_cycle(
+                            db,
+                            mt5,
+                            timing=timing,
+                            link_watch=link_watch,
+                            entry_due=entry_due,
+                            run_entry_now=do_entry,
+                            last_step=last_step,
+                        )
+                        did_work = True
+                except Exception:
+                    log.exception("manage cycle crashed at step=%s", last_step[0])
+                    bot_events.emit(
+                        "ERROR",
+                        "error",
+                        f"manage cycle crashed step={last_step[0]}",
+                        data={"step": last_step[0]},
+                    )
+                finally:
+                    total_ms = (time.monotonic() - t0) * 1000.0
+                    _emit_timing_if_needed(timing, total_ms, timing_log=timing_log)
+                    if total_ms / 1000.0 > slow_cycle_sec:
+                        log.warning(
+                            "Slow manage cycle %.1fs step=%s",
+                            total_ms / 1000.0,
+                            last_step[0],
+                        )
+                        bot_events.emit(
+                            "WARNING",
+                            "slow_cycle",
+                            f"Slow manage cycle {total_ms/1000.0:.1f}s step={last_step[0]}",
+                            data={"sec": round(total_ms / 1000.0, 2), "step": last_step[0]},
+                        )
+                    _active_timing = None
+                    next_manage = time.monotonic() + manage_sec
+
+            if time.monotonic() >= next_housekeep:
+                try:
+                    if mt5.ensure_connected():
+                        run_housekeep_cycle(db, mt5, last_step=last_step)
+                except Exception:
+                    log.exception("housekeep cycle crashed")
+                finally:
+                    next_housekeep = time.monotonic() + housekeep_sec
+
+            # Heartbeat every loop so watchdog stays calm at POLL_SEC=1.
             (bot_dir / "heartbeat.txt").write_text(iso(utcnow()), encoding="utf-8")
-            time.sleep(poll_sec)
+
+            # Sleep until the nearer of entry/manage/housekeep due times.
+            now = time.monotonic()
+            wake = min(next_entry, next_housekeep)
+            if open_count > 0:
+                wake = min(wake, next_manage)
+            delay = max(0.05, wake - now)
+            time.sleep(min(delay, poll_sec))
     except KeyboardInterrupt:
         log.info("Stopped by user")
     finally:
