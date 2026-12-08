@@ -142,7 +142,7 @@ class TestSupabaseTimeoutContinues(unittest.TestCase):
         ):
             bot.run_cycle(db, mt5, last_step=last_step)
 
-        self.assertEqual(last_step[0], "done")
+        self.assertIn(last_step[0], ("done", "housekeep_done"))
         self.assertTrue(any("fetch_new_signals" in line for line in cm.output))
 
     def test_sb_call_emits_timeout_warning(self) -> None:

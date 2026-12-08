@@ -1,13 +1,14 @@
 # אסטרטגיית xaubot
 
-עודכן לאחרונה: 2026-11-23
+עודכן לאחרונה: 2026-12-08
 
 בוט העתקה: קורא איתותים מ-Supabase ופותח אותם בחשבון MT5 (מקומי או VPS).  
 הבוט **לא** מייצר איתותים. האיתות נוצר במקור חיצוני (טבלת `wick_strategy` — אסטרטגיית ‎+60).  
 MAGIC = `260860` (נפרד מפריצה `260831`).  
 במקביל הוא מחשב כל יום מסחר רמות Gann (יומי / לונדון / NY) ושומר ב-`gann_levels` — בלי לפתוח מהן עסקאות.  
 נעילת **40/30** מנוהלת **מקומית בבוט** בעמודות `bot_lock_*` — לא דרך `lock_state` של הוובהוק.  
-אין פילטרי כניסה בבוט — `active_filters()` תמיד `[]` (סינון ב־Pine). קבצי `bot1_filters/` נשארים בדיסק ולא נטענים; `STRATEGY` ב־`.env` לא משפיע.
+`active_filters()` תמיד `[]` (מודולי `bot1_filters/` לא נטענים; `STRATEGY` ב־`.env` לא משפיע).  
+פילטרי כניסה חיים נפרדים: **MINTP** / **FAR** / **ATR15** (`filters_live.py` + `atr15.py`) — ראו למטה.
 
 ## מקור האיתות
 
@@ -35,14 +36,20 @@ MAGIC = `260860` (נפרד מפריצה `260831`).
 
 איתות חדש לסריקה = `status=open` ו־`mt5_ticket` null ו־`copied_at` null (דילוג סופי מסמן `copied_at`).
 
-לפני פתיחה:
-1. `active_filters()` — תמיד **רשימה ריקה**; סינון כניסה ב־Pine בלבד
-2. גיל איתות ≤ `MAX_AGE_SEC` (ברירת מחדל 180) — תקרת בטיחות מ־`created_at`
-3. סליפג' `|live - entry|` ≤ `min(MAX_SLIP_USD, MAX_SLIP_STOP_FRAC × |entry − stop|)` (ברירות מחדל 1.50 ו־0.20)
-4. מספר פוזיציות פתוחות של הבוט (MAGIC נוכחי) < `MAX_OPEN` (ברירת מחדל **6**)
-5. מרחק SL/TP ≥ `trade_stops_level` של הברוקר
-6. `preopen_check` (`PREOPEN_CHECK=1`, מצב `PREOPEN_MODE=block|shadow`): רענון השורה + M1 מ־`entry_time+5m` (כולל נר הדקה הנוכחית). דילוג סופי אם Pine כבר closed / נגע SL / TP / עבר את נעילת 30% אחרי נגיעה ב־40%. אם נגע ב־40% והמחיר עדיין בצד הרווח → פתיחה עם SL=30% ו־`bot_lock_state=locked`; אם `lock30` קרוב למחיר מ־`min_stop_distance` → פתיחה עם הסטופ המקורי ו־`manage_lock` בסבב הבא. ב־`shadow` רק לוג. `copied_at` רק בדילוג סופי / פילטר / גיל / פתיחה מוצלחת — דחיית slip או `max_open` משאירה null ל־retry.
-7. אם `DRY_RUN=1` — רק כתיבת מה היה נפתח ל-`mt5_error`, בלי פקודה ל-MT5
+לפני פתיחה (סדר):
+1. כיוון תקין + `stop`/`tp` קיימים
+2. **MINTP** (`MINTP_MODE`, ברירת קוד `off`; VPS מומלץ `block`): אם `abs(tp−entry) ≤ MINTP_USD` (ברירת 5) → דילוג סופי `min_tp` + `tp_dist` באותו UPDATE. לפני slip/stops.
+3. `active_filters()` — תמיד **רשימה ריקה** (מודולי `bot1_filters/` לא רצים)
+4. גיל איתות ≤ `MAX_AGE_SEC` (ברירת מחדל 180) — תקרת בטיחות מ־`created_at`
+5. מספר פוזיציות פתוחות של הבוט (MAGIC נוכחי) < `MAX_OPEN` (ברירת מחדל **6**)
+6. סליפג' `|live - entry|` ≤ `min(MAX_SLIP_USD, MAX_SLIP_STOP_FRAC × |entry − stop|)` (ברירות מחדל 1.50 ו־0.20) — **לא השתנה**
+7. מרחק SL/TP ≥ `trade_stops_level` של הברוקר
+8. **FAR** (`FAR_MODE`, ברירת קוד `off`; VPS מומלץ `shadow`): `far_dist = d×(entry−broken_level)` (`d=+1` long / `−1` short). לצבעי `FAR_COLORS` (ברירת `london,ny`): אם `far_dist > FAR_MAX_USD` (5) ב־`block` → דילוג `far_close`. צהוב → לא נמדד (`null`). אחרי guards, לפני preopen. בלי קריאת Supabase/MT5 נוספת.
+9. **ATR15** (`ATR15_MODE`, ברירת קוד `off`; VPS מומלץ `shadow`): Wilder ATR(14) על M15 סגורים מהמטמון בלבד (`atr15.get(entry_time)`). אם `ATR15_LO < atr ≤ ATR15_HI` (13 / 18.7) ב־`block` → דילוג `atr15_mid` (מוכן, לא מופעל ב־shadow). refresh בעלייה + housekeep כשנר M15 חדש — **לא** בלולאת כניסות/ניהול. ערך חסר → לא חוסם.
+10. `preopen_check` (`PREOPEN_CHECK=1`, מצב `PREOPEN_MODE=block|shadow`): רענון השורה + M1 מ־`entry_time+5m` (כולל נר הדקה הנוכחית). דילוג סופי אם Pine כבר closed / נגע SL / TP / עבר את נעילת 30% אחרי נגיעה ב־40%. אם נגע ב־40% והמחיר עדיין בצד הרווח → פתיחה עם SL=30% ו־`bot_lock_state=locked`; אם `lock30` קרוב למחיר מ־`min_stop_distance` → פתיחה עם הסטופ המקורי ו־`manage_lock` בסבב הבא. ב־`shadow` רק לוג. `copied_at` רק בדילוג סופי / פילטר / גיל / פתיחה מוצלחת — דחיית slip או `max_open` משאירה null ל־retry.
+11. אם `DRY_RUN=1` — רק כתיבת מה היה נפתח ל-`mt5_error`, בלי פקודה ל-MT5
+
+אחרי מילוי (באותו payload עם `bot_filled_at`): `tp_dist`, `far_dist`, `shadow_far`, `atr15`, `shadow_atr15`. אם ATR היה None לפני send — מותר `atr15.refresh` פעם אחת אחרי fill. ב־`shadow`: לוג `ShadowFilter` + `bot_events` `shadow_filter` רק לשורות שנפתחו.
 
 פתיחה חיה (`DRY_RUN=0`):
 1. claim על `copied_at` (רק אם עוד null) — מונע כפילות
@@ -52,10 +59,11 @@ MAGIC = `260860` (נפרד מפריצה `260831`).
 5. אחרי מילוי: `mt5_ticket`, `copied_at`, `mt5_fill_price` (לא דורסים את `entry` של היומן); ב־`OPEN_LOCKED` גם `bot_lock_state=locked` / `bot_lock_sl`
 6. כשל פתיחה: `mt5_error`, איפוס `copied_at` לניסיון חוזר. דילוג preopen: `copied_at=now`, בלי טיקט, בלי retry
 
-## פילטרים (`bot1_filters/`)
+## פילטרים
 
-`active_filters()` מחזיר תמיד `[]` — אין חסימת כניסה בבוט (סינון ב־Pine).  
-מודולי הפילטרים נשארים בתיקייה לשימוש עתידי / היסטוריה, ולא נטענים.
+**חיים (`filters_live.py` / `atr15.py`):** MINTP / FAR / ATR15 — מצבי `off|shadow|block` (ברירת קוד לכל MODE היא `off`). אין I/O לפני `order_send` מעבר ל־guards הקיימים; ATR מהמטמון בלבד.
+
+**`bot1_filters/`:** `active_filters()` מחזיר תמיד `[]` — מודולים בדיסק לשימוש עתידי / היסטוריה, ולא נטענים.
 
 תיעוד/מעקב עסקאות נשאר ב־UTC; Gann לפי `Asia/Jerusalem`.
 
@@ -177,6 +185,7 @@ python bot.py
 
 - **2026-12-07** — `POLL_SEC=1` + `MANAGE_SEC=1` + `HOUSEKEEP_SEC=60`; `TIMING_LOG` + עמודות `bot_*_at` (כתיבה אחרי fill / עם skip); `mt5_disconnect`/`reconnect`; 10018 בלי retry. בלי שינוי slip/לוט/40/30.
 - **2026-11-27** — סעיף 9: `safe_close` מטפל ב־10029 כ־`frozen_retry` (בלי `mt5_error`). לוג עמיד ב־`logs/bot.log` + `bot_events` (תור/`put_nowait`/insert 5s); watchdog stderr מתוארך + `age=`/`StaleSec`. Timeout אמיתי רק ל־Supabase; MT5 — מדידת משך + WARNING בלי threads. `Slow cycle`; `Resume open trades`. בלי שינוי slip/לימיט/40/30/לוט.
+- **2026-12-08** — פילטרי כניסה חיים: MINTP (`block`, ≤$5 TP) לפני slip; FAR (`shadow`, >$5 מ־`broken_level` ל־london/ny); ATR15 (`shadow`, mid-band 13–18.7 Wilder M15 מהמטמון). עמודות `tp_dist`/`far_dist`/`shadow_far`/`atr15`/`shadow_atr15`. בלי שינוי slip/lot/נעילה/יציאה; בלי Supabase/MT5 לפני `order_send`.
 - **2026-11-23** — `preopen_check` לפני פתיחה (דילוג אם Pine כבר סיים / נעילה עברה; `OPEN_LOCKED` עם SL=30%, או סטופ מקורי אם `lock30` צפוף ל־stops). `copied_at` רק בהחלטה סופית / פתיחה מוצלחת; slip/`max_open` משאירים null. `m1_bars_since` כולל נר נוכחי. סגירה בטוחה (`safe_close_position`). `PINE_EXIT_SYNC_SEC` ברירת מחדל 3 מ־`updated_at`. שערי slip לא השתנו (VPS: `MAX_SLIP_STOP_FRAC=0.50`).
 - **2026-11-22** — `lot_mult`: הוובהוק שומר את השדה בכניסה (חסר → 1, אחרת תקרה 1 ורצפה 0.05). הבוט פותח `LOT_SIZE × lot_mult`. בלי השדה הלוט נשאר מלא. נעילה, סנכרון ו־`active_filters()` לא השתנו.
 - **2026-11-22** — Cutover ל־`wick_strategy` (+60): `TABLE=wick_strategy`, `MAGIC=260860`, נעילה 40/30 מיידית על M1 מ־`entry_time+5m` בעמודות `bot_lock_*` (בלי לכתוב `stop`); אם המחיר כבר עבר את ה־30% → סגירה בשוק כ־lock; `PINE_EXIT_SYNC`; `MAX_OPEN=6`. `active_filters()` תמיד `[]` (לא תלוי ב־`STRATEGY`). סליפג׳: `min(MAX_SLIP_USD, MAX_SLIP_STOP_FRAC×|entry−stop|)` (ברירות 1.5 / 0.20). לוג עלייה: `wick table=… magic=… filters=[]`.

@@ -17,6 +17,17 @@
 
 ---
 
+## ⭐ חשוב להשוואה — 2026-12-08 — MINTP block + FAR/ATR15 shadow
+
+- Commit: *(יושלם אחרי commit)*
+- שלושה פילטרי כניסה חיים (`filters_live.py` / `atr15.py`):
+  - **MINTP** `MINTP_MODE=block`, `MINTP_USD=5` — דילוג אם `abs(tp−entry) ≤ 5` (לפני slip).
+  - **FAR** `FAR_MODE=shadow`, `FAR_MAX_USD=5`, `FAR_COLORS=london,ny` — מרחק חתום מ־`broken_level`; shadow לוג בלבד.
+  - **ATR15** `ATR15_MODE=shadow`, `ATR15_LO=13`, `ATR15_HI=18.7` — Wilder ATR(14) M15 מהמטמון (refresh בעלייה + housekeep על נר חדש).
+- עמודות: `tp_dist`, `far_dist`, `shadow_far`, `atr15`, `shadow_atr15` (`sql/wick_filters_08-12.sql`).
+- **לא** השתנו: slip gate, lot / `lot_mult`, נעילה 40/30, לוגיקת יציאה. אין קריאת Supabase/MT5 נוספת לפני `order_send`.
+- **VPS:** להחיל SQL → להוסיף ל־`.env` את שבעת משתני הפילטר (כמו ב־`.env.example`) → `git pull` + restart watchdog/bot. ברירת MODE בקוד = `off` אם חסר ב־`.env`.
+
 ## 2026-12-07 — TIMING_LOG + POLL_SEC=1 + MANAGE_SEC
 
 - Commit: `f355e79`

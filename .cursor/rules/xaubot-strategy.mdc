@@ -7,14 +7,16 @@ alwaysApply: true
 
 This project copies `wick_strategy` (+60) signals from Supabase (`pcieshmxxwplaodkrqet`) into MT5 (local or Windows VPS). MAGIC `260860`.
 
-Current rules (2026-12-07):
+Current rules (2026-12-08):
 
-- Poll new entries every `POLL_SEC` seconds (default **1**). Manage lock/sync every `MANAGE_SEC` (default **1**), yielding to entry checks if due. Idle: only the pending-signals query. Housekeep (gann/statics/orphans) every `HOUSEKEEP_SEC` (default **60**), always.
-- Startup log: `wick table=wick_strategy magic=260860 filters=[]` plus `===== Bot start … commit=… =====` and `Resume open trades: N`.
+- Poll new entries every `POLL_SEC` seconds (default **1**). Manage lock/sync every `MANAGE_SEC` (default **1**), yielding to entry checks if due. Idle: only the pending-signals query. Housekeep (atr15 on new M15 + gann/statics/orphans) every `HOUSEKEEP_SEC` (default **60**), always.
+- Startup log: `wick table=wick_strategy magic=260860 filters=[]` plus `===== Bot start … commit=… =====` (includes mintp/far/atr15 modes) and `Resume open trades: N`. atr15.refresh on startup.
 - New signal = `status=open`, `mt5_ticket` null, and `copied_at` null. Market order only: long=BUY, short=SELL.
 - `TABLE=wick_strategy`, `MAGIC=260860` (breakout was gold_trades / 260831 — recover from git history if needed).
-- `active_filters()` always returns `[]` — Pine owns entry filters. Does not read `STRATEGY` from `.env`. Filter modules under `bot1_filters/` are kept but not loaded.
-- Guards before open: `MAX_AGE_SEC` (180 safety cap from `created_at`), slip ≤ `min(MAX_SLIP_USD` 1.5, `MAX_SLIP_STOP_FRAC` 0.20 × `|entry−stop|)`, `MAX_OPEN` (default 6), broker stops distance. Default `DRY_RUN=0`.
+- `active_filters()` always returns `[]`. Does not read `STRATEGY` from `.env`. Live filters: **MINTP** / **FAR** / **ATR15** (`filters_live.py`, `atr15.py`). Code MODE defaults = `off`. Recommended VPS: `MINTP_MODE=block`, `FAR_MODE=shadow`, `ATR15_MODE=shadow`.
+- Open order: direction+stop/tp → MINTP (before slip) → age/max_open/slip/stops → FAR → ATR15 (cache get only) → preopen → claim → order_send. No extra Supabase/MT5 I/O before send. Missing filter inputs → None (WARNING, do not block).
+- Guards before open: `MAX_AGE_SEC` (180 safety cap from `created_at`), slip ≤ `min(MAX_SLIP_USD` 1.5, `MAX_SLIP_STOP_FRAC` 0.20 × `|entry−stop|)` unchanged, `MAX_OPEN` (default 6), broker stops distance. Default `DRY_RUN=0`.
+- After fill (same payload): `tp_dist`, `far_dist`, `shadow_far`, `atr15`, `shadow_atr15`. ShadowFilter INFO + `bot_events` only on opened rows when MODE=shadow. Optional one atr15.refresh after fill if cache miss.
 - `preopen_check` (`PREOPEN_CHECK` default on, `PREOPEN_MODE=block|shadow`; first VPS day prefer `shadow`): refresh row + M1 from `entry_time+5m` including forming bar; final skip if Pine closed / SL / TP / lock already passed; `OPEN_LOCKED` opens with 30% SL unless lock is tighter than broker `min_stop_distance` (then orig stop + `manage_lock` next poll). Final skip / filter / age set `copied_at`; slip / `max_open` / stops-too-close leave `copied_at` null for retry.
 - Claim `copied_at` (null-only) before send; clear `copied_at` again if open fails so the row is not stuck.
 - SL/TP from the row at open (or lock SL on `OPEN_LOCKED`). Volume is `LOT_SIZE × lot_mult` (missing / invalid / 0 → 1; clamp to [0.05, 1]). Symbol from `MT5_SYMBOL`. `LOT_SIZE` in `.env` stays unchanged.

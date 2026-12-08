@@ -20,7 +20,9 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from supabase import Client, ClientOptions, create_client
 
+import atr15
 import bot_events
+import filters_live
 from bot1_filters import active_filters, run_filters
 from gann import sync_gann_levels
 from lock import manage_lock, resolve_exit_reason
@@ -30,6 +32,102 @@ from mt5_client import MT5Client, MT5Error
 from preopen import preopen_check
 from sessions import SessionManager
 from statics import sync_daily_statics
+
+
+def _filter_mode(name: str, default: str = "off") -> str:
+    raw = (os.getenv(name) or default).strip().lower()
+    return raw if raw in ("off", "shadow", "block") else default
+
+
+def _parse_color_set(raw: str | None) -> set[str]:
+    return {p.strip().lower() for p in (raw or "").split(",") if p.strip()}
+
+
+def _emit_shadow_filters(
+    *,
+    trade_id: Any,
+    color: str,
+    direction: str,
+    trade: dict[str, Any],
+    mintp_mode: str,
+    mintp_usd: float,
+    td: float | None,
+    small: bool | None,
+    far_mode: str,
+    far_max: float,
+    fd: float | None,
+    far: bool | None,
+    atr15_mode: str,
+    atr15_lo: float,
+    atr15_hi: float,
+    a15: float | None,
+    mid: bool | None,
+) -> None:
+    """INFO + bot_events for shadow modes on successfully opened rows only."""
+    tid = str(trade_id)
+    if mintp_mode == "shadow" and small is not None:
+        would = 1 if small else 0
+        msg = (
+            f"ShadowFilter mintp trade={tid} color={color} "
+            f"tp_dist={td if td is not None else 'none'} would_block={would}"
+        )
+        log.info(msg)
+        bot_events.emit(
+            "INFO",
+            "shadow_filter",
+            msg,
+            trade_id=tid,
+            data={
+                "filter": "mintp",
+                "tp_dist": round(td, 3) if td is not None else None,
+                "would_block": would,
+                "usd": mintp_usd,
+            },
+        )
+    if far_mode == "shadow" and far is not None:
+        level = trade.get("broken_level")
+        entry = trade.get("entry")
+        would = 1 if far else 0
+        msg = (
+            f"ShadowFilter far trade={tid} color={color} dir={direction} "
+            f"entry={entry} level={level} dist={fd if fd is not None else 'none'} "
+            f"would_block={would}"
+        )
+        log.info(msg)
+        bot_events.emit(
+            "INFO",
+            "shadow_filter",
+            msg,
+            trade_id=tid,
+            data={
+                "filter": "far",
+                "color": color,
+                "dist": round(fd, 3) if fd is not None else None,
+                "would_block": would,
+                "max_usd": far_max,
+            },
+        )
+    if atr15_mode == "shadow" and mid is not None:
+        would = 1 if mid else 0
+        msg = (
+            f"ShadowFilter atr15 trade={tid} color={color} "
+            f"atr15={a15 if a15 is not None else 'none'} "
+            f"lo={atr15_lo} hi={atr15_hi} would_block={would}"
+        )
+        log.info(msg)
+        bot_events.emit(
+            "INFO",
+            "shadow_filter",
+            msg,
+            trade_id=tid,
+            data={
+                "filter": "atr15",
+                "atr15": round(float(a15), 3) if a15 is not None else None,
+                "would_block": would,
+                "lo": atr15_lo,
+                "hi": atr15_hi,
+            },
+        )
 
 TABLE = "wick_strategy"
 MAGIC = 260860
@@ -277,10 +375,12 @@ def finalize_skip_signal(
     reason: str,
     *,
     bot_seen_at: str | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     """Mark signal handled without opening: copied_at set, ticket stays null.
 
     Does not overwrite an existing mt5_error that already explains another skip.
+    Optional `extra` columns (e.g. tp_dist / far_dist) merge into the same UPDATE.
     """
     trade_id = trade["id"]
     now = iso(utcnow())
@@ -288,6 +388,8 @@ def finalize_skip_signal(
     existing = (trade.get("mt5_error") or "").strip()
     if not existing:
         payload["mt5_error"] = reason[:500]
+    if extra:
+        payload.update(extra)
     payload = _attach_bot_seen(trade, payload, bot_seen_at)
     _sb_call(
         "finalize_skip_signal",
@@ -480,6 +582,37 @@ def open_signal(
         finalize_skip_signal(db, trade, "missing stop or tp", bot_seen_at=seen_at)
         return False
 
+    color = (trade.get("color") or "").strip().lower()
+    mintp_mode = _filter_mode("MINTP_MODE", "off")
+    mintp_usd = env_float("MINTP_USD", 5.0)
+    far_mode = _filter_mode("FAR_MODE", "off")
+    far_max = env_float("FAR_MAX_USD", 5.0)
+    far_colors = _parse_color_set(os.getenv("FAR_COLORS", "london,ny"))
+    atr15_mode = _filter_mode("ATR15_MODE", "off")
+    atr15_lo = env_float("ATR15_LO", 13.0)
+    atr15_hi = env_float("ATR15_HI", 18.7)
+
+    td = filters_live.tp_dist(trade)
+    if td is None:
+        log.warning("Filter mintp: missing tp/entry for %s", trade_id)
+    small = filters_live.is_mintp(td, mintp_usd)
+    if mintp_mode == "block" and small is True:
+        extra = {"tp_dist": round(td, 3)} if td is not None else None
+        finalize_skip_signal(
+            db,
+            trade,
+            f"min_tp dist={td:.2f}",
+            bot_seen_at=seen_at,
+            extra=extra,
+        )
+        log.info(
+            "Filter mintp BLOCK trade=%s color=%s tp_dist=%s",
+            trade_id,
+            color,
+            f"{td:.2f}" if td is not None else "none",
+        )
+        return False
+
     ctx = {
         "now": parse_ts(trade.get("created_at")) or utcnow(),
         "same_bar_open": same_bar_open(db, trade),
@@ -545,6 +678,46 @@ def open_signal(
             ),
         )
         log.warning("Defer %s: stops too close (copied_at stays null)", trade_id)
+        return False
+
+    fd = filters_live.far_dist(trade)
+    if fd is None:
+        log.warning("Filter far: missing broken_level/entry/direction for %s", trade_id)
+    far = filters_live.is_far(color, fd, far_colors, far_max)
+    if far_mode == "block" and far is True:
+        extra = {"far_dist": round(fd, 3)} if fd is not None else None
+        finalize_skip_signal(
+            db,
+            trade,
+            f"far_close dist={fd:.2f}",
+            bot_seen_at=seen_at,
+            extra=extra,
+        )
+        log.info(
+            "Filter far BLOCK trade=%s color=%s far_dist=%s",
+            trade_id,
+            color,
+            f"{fd:.2f}" if fd is not None else "none",
+        )
+        return False
+
+    entry_ts = parse_ts(trade.get("entry_time"))
+    a15 = atr15.get(entry_ts)
+    mid = filters_live.is_atr_mid(a15, atr15_lo, atr15_hi)
+    if atr15_mode == "block" and mid is True:
+        finalize_skip_signal(
+            db,
+            trade,
+            f"atr15_mid atr={a15:.2f}",
+            bot_seen_at=seen_at,
+            extra={"atr15": round(float(a15), 3)} if a15 is not None else None,
+        )
+        log.info(
+            "Filter atr15 BLOCK trade=%s color=%s atr15=%s",
+            trade_id,
+            color,
+            f"{a15:.2f}" if a15 is not None else "none",
+        )
         return False
 
     open_locked = False
@@ -764,6 +937,15 @@ def open_signal(
         fill_price = tick.ask if side == "buy" else tick.bid
     fill_price = mt5.normalize_price(fill_price, symbol)
 
+    # One post-fill ATR refresh if cache miss (never before order_send).
+    if a15 is None:
+        try:
+            atr15.refresh(mt5, symbol)
+            a15 = atr15.get(entry_ts)
+            mid = filters_live.is_atr_mid(a15, atr15_lo, atr15_hi)
+        except Exception:
+            log.exception("atr15 post-fill refresh failed for %s", trade_id)
+
     payload = {
         "mt5_ticket": ticket,
         "copied_at": iso(utcnow()),
@@ -776,6 +958,11 @@ def open_signal(
         "bot_lock_sl": (result.sl if result.sl is not None else open_sl) if open_locked else None,
         "bot_lock_pend_bar_time": None,
         "orig_stop": stop,
+        "tp_dist": round(td, 3) if td is not None else None,
+        "far_dist": round(fd, 3) if fd is not None else None,
+        "shadow_far": far,
+        "atr15": round(float(a15), 3) if a15 is not None else None,
+        "shadow_atr15": mid,
     }
     payload = _attach_bot_seen(trade, payload, seen_at)
     if order_sent_at and not trade.get("bot_order_sent_at"):
@@ -793,13 +980,41 @@ def open_signal(
             "bot_lock_sl",
             "bot_lock_pend_bar_time",
             "orig_stop",
+            "tp_dist",
+            "far_dist",
+            "shadow_far",
+            "atr15",
+            "shadow_atr15",
         ):
             payload.pop(key, None)
         update_trade(db, trade_id, payload)
-        log.warning("optional columns missing — apply sql/wick_bot_lock_columns.sql")
+        log.warning(
+            "optional columns missing — apply sql/wick_bot_lock_columns.sql "
+            "and sql/wick_filters_08-12.sql"
+        )
 
     if timing is not None:
         timing.opened = True
+
+    _emit_shadow_filters(
+        trade_id=trade_id,
+        color=color,
+        direction=direction,
+        trade=trade,
+        mintp_mode=mintp_mode,
+        mintp_usd=mintp_usd,
+        td=td,
+        small=small,
+        far_mode=far_mode,
+        far_max=far_max,
+        fd=fd,
+        far=far,
+        atr15_mode=atr15_mode,
+        atr15_lo=atr15_lo,
+        atr15_hi=atr15_hi,
+        a15=a15,
+        mid=mid,
+    )
 
     log.info(
         "Opened %s %s ticket=%s volume=%s fill=%s sl=%s tp=%s open_locked=%s",
@@ -1163,6 +1378,13 @@ def run_housekeep_cycle(
         if last_step is not None:
             last_step[0] = name
 
+    step("atr15")
+    try:
+        if atr15.needs_refresh():
+            atr15.refresh(mt5, os.getenv("MT5_SYMBOL", "XAUUSD"))
+    except Exception:
+        log.exception("atr15 housekeep refresh failed")
+
     step("gann")
     try:
         sync_gann_levels(db, mt5)
@@ -1320,9 +1542,25 @@ def main() -> None:
     except Exception:
         log.exception("Could not read stops_level for %s", symbol)
     log.info("wick table=%s magic=%s filters=[]", TABLE, MAGIC)
+
+    mintp_mode = _filter_mode("MINTP_MODE", "off")
+    mintp_usd = env_float("MINTP_USD", 5.0)
+    far_mode = _filter_mode("FAR_MODE", "off")
+    far_max = env_float("FAR_MAX_USD", 5.0)
+    far_colors_raw = (os.getenv("FAR_COLORS") or "london,ny").strip()
+    atr15_mode = _filter_mode("ATR15_MODE", "off")
+    atr15_lo = env_float("ATR15_LO", 13.0)
+    atr15_hi = env_float("ATR15_HI", 18.7)
+
+    try:
+        atr15.refresh(mt5, symbol)
+    except Exception:
+        log.exception("atr15 startup refresh failed")
+
     log.info(
         "Bot started. poll=%ss manage=%ss housekeep=%ss dry_run=%s lot=%s "
-        "symbol=%s timing_log=%s",
+        "symbol=%s timing_log=%s mintp_mode=%s mintp_usd=%s far_mode=%s "
+        "far_max=%s far_colors=%s atr15_mode=%s atr15_lo=%s atr15_hi=%s",
         poll_sec,
         manage_sec,
         housekeep_sec,
@@ -1330,6 +1568,14 @@ def main() -> None:
         env_float("LOT_SIZE", 0.01),
         symbol,
         timing_log,
+        mintp_mode,
+        mintp_usd,
+        far_mode,
+        far_max,
+        far_colors_raw,
+        atr15_mode,
+        atr15_lo,
+        atr15_hi,
     )
 
     # Resume: open copied trades continue lock/sync after restart.
@@ -1349,6 +1595,14 @@ def main() -> None:
             "manage_sec": manage_sec,
             "housekeep_sec": housekeep_sec,
             "resume_open": open_count,
+            "mintp_mode": mintp_mode,
+            "mintp_usd": mintp_usd,
+            "far_mode": far_mode,
+            "far_max": far_max,
+            "far_colors": far_colors_raw,
+            "atr15_mode": atr15_mode,
+            "atr15_lo": atr15_lo,
+            "atr15_hi": atr15_hi,
         },
     )
 
