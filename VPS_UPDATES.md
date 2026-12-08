@@ -14,8 +14,43 @@
 ```
 
 סימון: `⭐ חשוב להשוואה` = שינוי שישמש להשוואת ביצועים / נעילות / יומן מול תקופות קודמות.
+`⭐ גרסת ברירת מחדל (תאריך)` = הגרסה שנשמרה כנקודת חזרה בתאריך הזה (תג git + גיבוי .env).
 
 ---
+
+## ⭐ חשוב להשוואה — 2026-12-08 19:19 (שעון ישראל) — העלאה ל-VPS: timing + POLL_SEC=1 + MINTP/FAR/ATR15
+
+- הקוד ב-VPS עבר מ-`571fe39` ישירות ל-`a6ffacc` (git pull פעמיים: 571fe39→bb5ce6f→a6ffacc).
+  נכנסו יחד שני ערכים: 2026-12-07 (f355e79 + bb5ce6f) ו-2026-12-08 (3830579 + a6ffacc).
+- הפעלה: restart ל-watchdog ב-19:19 (17:19:40 UTC), בלי פוזיציות פתוחות.
+  לפני כן: פוזיציית NY שורט (ticket 2518445191) נסגרה ידנית מהנייד ב-19:17, ‏−84$.
+- אירוע start ב-bot_events: commit=a6ffacc, poll_sec=1, manage_sec=1, housekeep_sec=60,
+  mintp_mode=block (5), far_mode=shadow (5, london,ny), atr15_mode=shadow (13–18.7), resume_open=0.
+- לוג: `atr15.refresh bars=165 cache=152 last_closed=2026-12-08T17:00:00+00:00`.
+
+**מה נוסף / השתנה:**
+- מדידת זמנים: bot_events kind=timing; עמודות bot_seen_at / bot_order_sent_at / bot_filled_at (נכתבות אחרי fill או עם skip, בלי כתיבה לפני order_send).
+- בדיקת כניסות כל 1 שנ' (היה 5). ניהול נעילה/sync כל 1 שנ' בנפרד. gann/statics/orphans כל 60 שנ' (housekeep), גם בלי פוזיציה.
+- mt5_disconnect / mt5_reconnect ב-bot_events. retcode 10018 (Market closed): mt5_error בלי retry.
+- MINTP **block**: לא נכנסים אם |tp−entry| ≤ 5$ (כל הצבעים). נבדק לפני slip. דחייה עם mt5_error `min_tp dist=..`.
+- FAR **shadow**: לונדון/NY, d×(entry−broken_level) > 5$ → would_block=1. רק רישום.
+- ATR15 **shadow**: Wilder ATR(14) על M15 של MT5, 13 < atr ≤ 18.7 → would_block=1. רק רישום.
+- עמודות חדשות ב-wick_strategy: tp_dist, far_dist, shadow_far, atr15, shadow_atr15. אירועי shadow_filter ב-bot_events.
+
+**מה לא השתנה:** slip gate (MAX_SLIP_USD / MAX_SLIP_STOP_FRAC), LOT_SIZE, lot_mult, נעילה 40/30, לוגיקת יציאה, PINE_EXIT_SYNC_SEC, PREOPEN. Pine בחי נשאר v3.2 (התראה 6133476228). אין block על FAR או ATR15.
+
+**.env ב-VPS (שונה/נוסף):**
+POLL_SEC=1 (היה 5), MANAGE_SEC=1, HOUSEKEEP_SEC=60, TIMING_LOG=1,
+MINTP_MODE=block, MINTP_USD=5.0, FAR_MODE=shadow, FAR_MAX_USD=5.0, FAR_COLORS=london,ny,
+ATR15_MODE=shadow, ATR15_LO=13.0, ATR15_HI=18.7
+
+**SQL:** sql/wick_bot_timing_columns.sql + sql/wick_filters_08-12.sql — הוחלו על Supabase לפני ההעלאה.
+
+**גיבוי וחזרה:**
+- תג git `live-2026-12-08` → `571fe39` (נשמר ב-VPS וב-GitHub).
+- גיבוי `.env`: `C:\bots\xauusd\.env.backup-2026-12-08` (ה-.env מלפני ההעלאה).
+- חזרה מלאה: `git checkout live-2026-12-08` → `Copy-Item .env.backup-2026-12-08 .env -Force` → restart watchdog. חזרה ל-main: `git checkout main`.
+- חזרה חלקית: MINTP_MODE=off / FAR_MODE=off / ATR15_MODE=off או POLL_SEC=5 ב-.env → restart.
 
 ## ⭐ חשוב להשוואה — 2026-12-08 — MINTP block + FAR/ATR15 shadow
 
@@ -27,6 +62,7 @@
 - עמודות: `tp_dist`, `far_dist`, `shadow_far`, `atr15`, `shadow_atr15` (`sql/wick_filters_08-12.sql`).
 - **לא** השתנו: slip gate, lot / `lot_mult`, נעילה 40/30, לוגיקת יציאה. אין קריאת Supabase/MT5 נוספת לפני `order_send`.
 - **VPS:** להחיל SQL → להוסיף ל־`.env` את שבעת משתני הפילטר (כמו ב־`.env.example`) → `git pull` + restart watchdog/bot. ברירת MODE בקוד = `off` אם חסר ב־`.env`.
+- **הועלה ל-VPS ב-8.12.2026 19:19 (ראו הערך העליון).**
 
 ## 2026-12-07 — TIMING_LOG + POLL_SEC=1 + MANAGE_SEC
 
@@ -39,9 +75,11 @@
 - `mt5_disconnect` / `mt5_reconnect` ב־`bot_events`; `retcode=10018` Market closed — `mt5_error` + בלי retry (משאירים `copied_at`).
 - **לא** השתנו: slip, לוט, 40/30, לוגיקת יציאה (מלבד 10018).
 - **VPS:** `git pull` + restart watchdog/bot. אופציונלי ב־`.env`: `POLL_SEC=1`, `MANAGE_SEC=1`, `HOUSEKEEP_SEC=60`, `TIMING_LOG=1`. SQL: `sql/wick_bot_timing_columns.sql` (כבר הוחל על הפרויקט). חזרה: `POLL_SEC=5`.
+- **הועלה ל-VPS בפועל ב-8.12.2026 19:19, יחד עם MINTP/FAR/ATR15 (ראו הערך העליון).**
 
-## 2026-11-27 — לוג עמיד + 10029 + timeouts + bot_events (סעיף 9)
+## ⭐ גרסת ברירת מחדל (8.12.2026) — 2026-11-27 — לוג עמיד + 10029 + timeouts + bot_events (סעיף 9)
 
+- **⭐ זו גרסת ברירת המחדל של 8.12.2026:** רצה בחי מ-27.11 עד 8.12.2026 19:19. HEAD ב-VPS היה `571fe39` (Record section 9 hash). תג `live-2026-12-08`. גיבוי `.env.backup-2026-12-08` (POLL_SEC=5, בלי פילטרים). לחזרה — ראו ערך 2026-12-08 19:19.
 - Commit: `793d224`
 - `safe_close_position`: retcode **10029** → `frozen_retry` (בלי `mt5_error`; retry בסבב הבא). 10036 נשאר `already_closed`.
 - לוג ראשי: `logs/bot.log` (`TimedRotatingFileHandler`, חצות, 14 יום). `httpx`/`httpcore` → WARNING. שורת `===== Bot start … commit=… =====` + `Resume open trades: N`.
