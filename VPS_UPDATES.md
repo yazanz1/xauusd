@@ -19,7 +19,7 @@
 
 ## ⭐ חשוב להשוואה — 2026-12-08 — MINTP block + FAR/ATR15 shadow
 
-- Commit: *(יושלם אחרי commit)*
+- Commit: `3830579`
 - שלושה פילטרי כניסה חיים (`filters_live.py` / `atr15.py`):
   - **MINTP** `MINTP_MODE=block`, `MINTP_USD=5` — דילוג אם `abs(tp−entry) ≤ 5` (לפני slip).
   - **FAR** `FAR_MODE=shadow`, `FAR_MAX_USD=5`, `FAR_COLORS=london,ny` — מרחק חתום מ־`broken_level`; shadow לוג בלבד.
