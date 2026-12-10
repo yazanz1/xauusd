@@ -73,6 +73,30 @@ def test_is_atr_mid_band():
     assert filters_live.is_atr_mid(None, 13.0, 18.7) is None
 
 
+def test_range_ratio():
+    assert filters_live.range_ratio(45.0, 60.0) == 0.75
+    assert filters_live.range_ratio(45.0, None) is None
+    assert filters_live.range_ratio(None, 60.0) is None
+    assert filters_live.range_ratio(45.0, 0) is None
+    assert filters_live.range_ratio(45.0, -1.0) is None
+
+
+def test_is_rangev_boundaries():
+    assert filters_live.is_rangev(0.7499, 0.75, 1.25) is False
+    assert filters_live.is_rangev(0.75, 0.75, 1.25) is True  # lo included
+    assert filters_live.is_rangev(1.2499, 0.75, 1.25) is True
+    assert filters_live.is_rangev(1.25, 0.75, 1.25) is False  # hi excluded
+    assert filters_live.is_rangev(None, 0.75, 1.25) is None
+
+
+def test_pos_in_range():
+    assert filters_live.pos_in_range(100.0, 100.0, 120.0) == 0.0  # at the low
+    assert filters_live.pos_in_range(120.0, 100.0, 120.0) == 1.0  # at the high
+    assert filters_live.pos_in_range(110.0, 100.0, 120.0) == 0.5  # middle
+    assert filters_live.pos_in_range(100.0, 100.0, 100.0) is None  # zero range
+    assert filters_live.pos_in_range(None, 100.0, 120.0) is None
+
+
 def test_wilder_atr_known_series():
     # Constant TR=2 → after SMA seed ATR stays 2.
     trs = [2.0] * 20

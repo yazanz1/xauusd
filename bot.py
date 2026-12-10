@@ -23,6 +23,7 @@ from supabase import Client, ClientOptions, create_client
 import atr15
 import bot_events
 import filters_live
+import range_live
 from bot1_filters import active_filters, run_filters
 from gann import sync_gann_levels
 from lock import manage_lock, resolve_exit_reason
@@ -62,6 +63,13 @@ def _emit_shadow_filters(
     atr15_hi: float,
     a15: float | None,
     mid: bool | None,
+    rangev_mode: str = "off",
+    rangev_lo: float = 0.75,
+    rangev_hi: float = 1.25,
+    sofar: float | None = None,
+    range_v: float | None = None,
+    ratio: float | None = None,
+    rv: bool | None = None,
 ) -> None:
     """INFO + bot_events for shadow modes on successfully opened rows only."""
     tid = str(trade_id)
@@ -128,8 +136,52 @@ def _emit_shadow_filters(
                 "hi": atr15_hi,
             },
         )
+    if rangev_mode == "shadow" and rv is not None:
+        would = 1 if rv else 0
+        sofar_r = round(float(sofar), 3) if sofar is not None else None
+        v_r = round(float(range_v), 3) if range_v is not None else None
+        ratio_r = round(float(ratio), 4) if ratio is not None else None
+        msg = (
+            f"ShadowFilter rangev trade={tid} color={color} "
+            f"sofar={sofar_r if sofar_r is not None else 'none'} "
+            f"v={v_r if v_r is not None else 'none'} "
+            f"ratio={ratio_r if ratio_r is not None else 'none'} "
+            f"lo={rangev_lo} hi={rangev_hi} would_block={would}"
+        )
+        log.info(msg)
+        bot_events.emit(
+            "INFO",
+            "shadow_filter",
+            msg,
+            trade_id=tid,
+            data={
+                "filter": "rangev",
+                "sofar": sofar_r,
+                "v": v_r,
+                "ratio": ratio_r,
+                "lo": rangev_lo,
+                "hi": rangev_hi,
+                "would_block": would,
+            },
+        )
 
 TABLE = "wick_strategy"
+RANGE_TABLE = "range_live"
+# Per-trade range context written with the fill payload (sql/range_live_10-12.sql).
+RANGE_TAG_KEYS = (
+    "range_server_day",
+    "range_calc_at",
+    "range_day_high",
+    "range_day_low",
+    "range_sofar",
+    "range_v",
+    "range_atr_d",
+    "range_adr_d",
+    "range_ratio",
+    "range_on",
+    "range_ib",
+    "shadow_rangev",
+)
 MAGIC = 260860
 DEAL_ENTRY_OUT = 1
 DEAL_ENTRY_INOUT = 2
@@ -547,6 +599,73 @@ def stops_distance_ok(mt5: MT5Client, symbol: str, side: str, price: float, sl: 
     return (sl - price) >= min_dist and (price - tp) >= min_dist
 
 
+def _range_active() -> bool:
+    """False only when RANGE_LIVE=0 and RANGEV_MODE=off (full rollback: no range_live calls)."""
+    return env_bool("RANGE_LIVE", True) or _filter_mode("RANGEV_MODE", "shadow") != "off"
+
+
+def _rangev_eval(
+    cutoff: datetime | None,
+    lo: float,
+    hi: float,
+) -> tuple[tuple[float, float] | None, float | None, float | None, float | None, bool | None]:
+    """RANGEV inputs at the cut-off from the range_live cache only (no MT5 / Supabase).
+
+    Returns (ext, sofar, v, ratio, rv). All None when the cache does not reach the
+    cut-off. Never raises — a range_live problem must not stop an open.
+    """
+    try:
+        ext = range_live.extremes_until(cutoff)
+        if ext is None:
+            return None, None, None, None, None
+        sofar = ext[0] - ext[1]
+        v = range_live.v()
+        ratio = filters_live.range_ratio(sofar, v)
+        return ext, sofar, v, ratio, filters_live.is_rangev(ratio, lo, hi)
+    except Exception:
+        log.exception("rangev eval failed")
+        return None, None, None, None, None
+
+
+def _range_tags(
+    cutoff: datetime | None,
+    ext: tuple[float, float] | None,
+    sofar: float | None,
+    v: float | None,
+    ratio: float | None,
+    rv: bool | None,
+) -> dict[str, Any]:
+    """range_* columns + shadow_rangev for one trade. All None without a cache hit."""
+    empty: dict[str, Any] = dict.fromkeys(RANGE_TAG_KEYS)
+    if cutoff is None or ext is None:
+        return empty
+
+    def r3(value: float | None) -> float | None:
+        return round(float(value), 3) if value is not None else None
+
+    try:
+        on_range, ib_range = range_live.on_ib_until(cutoff)
+        atr_d, adr_d, _ = range_live.daily()
+        day = range_live.current_day()
+        return {
+            "range_server_day": day.isoformat() if day is not None else None,
+            "range_calc_at": iso(cutoff),
+            "range_day_high": r3(ext[0]),
+            "range_day_low": r3(ext[1]),
+            "range_sofar": r3(sofar),
+            "range_v": r3(v),
+            "range_atr_d": r3(atr_d),
+            "range_adr_d": r3(adr_d),
+            "range_ratio": round(float(ratio), 4) if ratio is not None else None,
+            "range_on": r3(on_range),
+            "range_ib": r3(ib_range),
+            "shadow_rangev": rv,
+        }
+    except Exception:
+        log.exception("range tags failed")
+        return empty
+
+
 def open_signal(
     db: Client,
     mt5: MT5Client,
@@ -591,6 +710,10 @@ def open_signal(
     atr15_mode = _filter_mode("ATR15_MODE", "off")
     atr15_lo = env_float("ATR15_LO", 13.0)
     atr15_hi = env_float("ATR15_HI", 18.7)
+    rangev_mode = _filter_mode("RANGEV_MODE", "shadow")
+    rangev_lo = env_float("RANGEV_LO", 0.75)
+    rangev_hi = env_float("RANGEV_HI", 1.25)
+    range_active = _range_active()
 
     td = filters_live.tp_dist(trade)
     if td is None:
@@ -717,6 +840,28 @@ def open_signal(
             trade_id,
             color,
             f"{a15:.2f}" if a15 is not None else "none",
+        )
+        return False
+
+    # RANGEV: range so far / V at the signal bar close (entry_time + 5 min).
+    # Cache only — no MT5 call before order_send. Cache miss → computed after the fill.
+    range_cutoff = entry_ts + timedelta(minutes=5) if entry_ts is not None else None
+    ext = sofar = range_v = ratio = rv = None
+    if range_active:
+        ext, sofar, range_v, ratio, rv = _rangev_eval(range_cutoff, rangev_lo, rangev_hi)
+    if rangev_mode == "block" and rv is True:
+        finalize_skip_signal(
+            db,
+            trade,
+            f"rangev ratio={ratio:.2f}",
+            bot_seen_at=seen_at,
+            extra=_range_tags(range_cutoff, ext, sofar, range_v, ratio, rv),
+        )
+        log.info(
+            "Filter rangev BLOCK trade=%s color=%s ratio=%.2f",
+            trade_id,
+            color,
+            ratio,
         )
         return False
 
@@ -946,6 +1091,17 @@ def open_signal(
         except Exception:
             log.exception("atr15 post-fill refresh failed for %s", trade_id)
 
+    # One post-fill range refresh if the cache did not reach the cut-off (never before order_send).
+    if range_active and ext is None and range_cutoff is not None:
+        try:
+            now_fill = utcnow()
+            if range_live.needs_daily_refresh(now_fill):
+                range_live.refresh_daily(mt5, symbol, now_fill)
+            range_live.refresh_intraday(mt5, symbol, now_fill)
+            ext, sofar, range_v, ratio, rv = _rangev_eval(range_cutoff, rangev_lo, rangev_hi)
+        except Exception:
+            log.exception("range_live post-fill refresh failed for %s", trade_id)
+
     payload = {
         "mt5_ticket": ticket,
         "copied_at": iso(utcnow()),
@@ -964,6 +1120,8 @@ def open_signal(
         "atr15": round(float(a15), 3) if a15 is not None else None,
         "shadow_atr15": mid,
     }
+    if range_active:
+        payload.update(_range_tags(range_cutoff, ext, sofar, range_v, ratio, rv))
     payload = _attach_bot_seen(trade, payload, seen_at)
     if order_sent_at and not trade.get("bot_order_sent_at"):
         payload["bot_order_sent_at"] = order_sent_at
@@ -985,12 +1143,13 @@ def open_signal(
             "shadow_far",
             "atr15",
             "shadow_atr15",
+            *RANGE_TAG_KEYS,
         ):
             payload.pop(key, None)
         update_trade(db, trade_id, payload)
         log.warning(
-            "optional columns missing — apply sql/wick_bot_lock_columns.sql "
-            "and sql/wick_filters_08-12.sql"
+            "optional columns missing — apply sql/wick_bot_lock_columns.sql, "
+            "sql/wick_filters_08-12.sql and sql/range_live_10-12.sql"
         )
 
     if timing is not None:
@@ -1014,6 +1173,13 @@ def open_signal(
         atr15_hi=atr15_hi,
         a15=a15,
         mid=mid,
+        rangev_mode=rangev_mode,
+        rangev_lo=rangev_lo,
+        rangev_hi=rangev_hi,
+        sofar=sofar,
+        range_v=range_v,
+        ratio=ratio,
+        rv=rv,
     )
 
     log.info(
@@ -1366,6 +1532,32 @@ def run_entry_cycle(
     return opened
 
 
+# ts of the last range_live row written (one upsert per minute at most).
+_range_last_ts: str | None = None
+
+
+def run_range_live_step(db: Client, mt5: MT5Client) -> None:
+    """Refresh the range cache; with RANGE_LIVE=1 upsert one `range_live` row per minute."""
+    global _range_last_ts
+    if not _range_active():
+        return
+    symbol = os.getenv("MT5_SYMBOL", "XAUUSD")
+    now = utcnow()
+    if range_live.needs_daily_refresh(now):
+        range_live.refresh_daily(mt5, symbol, now)
+    range_live.refresh_intraday(mt5, symbol, now)
+    if not env_bool("RANGE_LIVE", True):
+        return
+    row = range_live.snapshot(mt5, symbol, now)
+    if row is None or row["ts"] == _range_last_ts:
+        return
+    _sb_call(
+        "range_live_upsert",
+        lambda: db.table(RANGE_TABLE).upsert(row, on_conflict="ts").execute(),
+    )
+    _range_last_ts = row["ts"]
+
+
 def run_housekeep_cycle(
     db: Client,
     mt5: MT5Client,
@@ -1384,6 +1576,12 @@ def run_housekeep_cycle(
             atr15.refresh(mt5, os.getenv("MT5_SYMBOL", "XAUUSD"))
     except Exception:
         log.exception("atr15 housekeep refresh failed")
+
+    step("range_live")
+    try:
+        run_range_live_step(db, mt5)
+    except Exception:
+        log.exception("range_live housekeep failed")
 
     step("gann")
     try:
@@ -1557,10 +1755,22 @@ def main() -> None:
     except Exception:
         log.exception("atr15 startup refresh failed")
 
+    range_write = env_bool("RANGE_LIVE", True)
+    rangev_mode = _filter_mode("RANGEV_MODE", "shadow")
+    rangev_lo = env_float("RANGEV_LO", 0.75)
+    rangev_hi = env_float("RANGEV_HI", 1.25)
+    if _range_active():
+        try:
+            range_live.refresh_daily(mt5, symbol)
+            range_live.refresh_intraday(mt5, symbol, utcnow())
+        except Exception:
+            log.exception("range_live startup refresh failed")
+
     log.info(
         "Bot started. poll=%ss manage=%ss housekeep=%ss dry_run=%s lot=%s "
         "symbol=%s timing_log=%s mintp_mode=%s mintp_usd=%s far_mode=%s "
-        "far_max=%s far_colors=%s atr15_mode=%s atr15_lo=%s atr15_hi=%s",
+        "far_max=%s far_colors=%s atr15_mode=%s atr15_lo=%s atr15_hi=%s "
+        "range_live=%s rangev_mode=%s rangev_lo=%s rangev_hi=%s",
         poll_sec,
         manage_sec,
         housekeep_sec,
@@ -1576,6 +1786,10 @@ def main() -> None:
         atr15_mode,
         atr15_lo,
         atr15_hi,
+        int(range_write),
+        rangev_mode,
+        rangev_lo,
+        rangev_hi,
     )
 
     # Resume: open copied trades continue lock/sync after restart.
@@ -1603,6 +1817,10 @@ def main() -> None:
             "atr15_mode": atr15_mode,
             "atr15_lo": atr15_lo,
             "atr15_hi": atr15_hi,
+            "range_live": int(range_write),
+            "rangev_mode": rangev_mode,
+            "rangev_lo": rangev_lo,
+            "rangev_hi": rangev_hi,
         },
     )
 

@@ -18,6 +18,36 @@
 
 ---
 
+## ⭐ חשוב להשוואה — 2026-12-10 — range_live + RANGEV shadow (עדיין לא הועלה ל-VPS)
+
+- Commit: עדיין אין (הקוד ממתין לבדיקת diff; לא בוצע push).
+- מודול חדש `range_live.py`: טווח יומי חי מנתוני MT5 של הברוקר. יום = יום שרת (00:00 שרת = 17:00 ניו יורק).
+  - יומי: `V = min(atr_d, adr_d)` — Wilder ATR(14) ו־ADR(14) על נרות D1 סגורים שלפני היום (נר עם high−low ≤ 1.0 לא נספר). נטענים 70 ימים אחורה (~50 נרות).
+  - תוך־יומי: מטמון M1 מצטבר ליום השרת — `day_open` / `day_high` / `day_low`, טווח לילה ON (עד 16:30 שרת), טווח IB (16:30–17:30 שרת). רק נרות סגורים. איפוס במעבר יום שרת.
+- טבלת `range_live`: שורה אחת לדקה מתוך housekeep (upsert לפי `ts`). אין שורה כשאין ליום השרת נר M1 סגור (סוף שבוע / הפסקה יומית).
+- תיוג כל עסקה שנפתחה (באותו UPDATE של ה־fill), לפי סגירת נר האיתות (`entry_time` + 5 דק׳):
+  `range_server_day`, `range_calc_at`, `range_day_high`, `range_day_low`, `range_sofar`, `range_v`, `range_atr_d`, `range_adr_d`, `range_ratio`, `range_on`, `range_ib`, `shadow_rangev`.
+- RANGEV **shadow**: `would_block=1` כאשר `0.75 ≤ range_sofar / V < 1.25`. רק רישום: שורת לוג `ShadowFilter rangev …` + `bot_events` (`shadow_filter`, `data.filter=rangev`). שום דבר לא נחסם.
+- מיקום ב־`open_signal`: אחרי ATR15, לפני preopen. לפני `order_send` קוראים רק מהמטמון (בלי MT5 / Supabase). אם המטמון עוד לא מגיע לסגירת נר האיתות — החישוב נעשה אחרי ה־fill.
+- שורת העלייה `Bot started.` ואירוע `start` כוללים `range_live` / `rangev_mode` / `rangev_lo` / `rangev_hi`.
+
+**מה לא השתנה:** slip gate, LOT_SIZE, lot_mult, `lock.py`, MINTP / FAR / ATR15, לוגיקת יציאה, PINE_EXIT_SYNC, סדר הבדיקות הקיימות ב־`open_signal`, תזמון `order_send`. אין `order_send` חדש.
+
+**.env ב-VPS (להוסיף):**
+RANGE_LIVE=1, RANGEV_MODE=shadow, RANGEV_LO=0.75, RANGEV_HI=1.25
+(ברירות הקוד זהות: בלי השורות האלה הבוט עדיין יכתוב ל־`range_live` וירוץ ב־shadow.)
+
+**SQL:** `sql/range_live_10-12.sql` — הוחל על Supabase ב־10.12 (migration `range_live_10_12`). לא להריץ שוב.
+
+**הערות הפעלה:**
+- `git pull` → להוסיף את 4 השורות ל־`.env` → restart watchdog. בלוג העלייה לחפש `range_live.refresh_daily day=… v=…`.
+- ב־70 העסקאות האחרונות עם `bot_seen_at` הבוט ראה את האיתות חציון 7.9 שנ׳ אחרי סגירת נר ה־5 דק׳ (טווח 4–10 שנ׳), וה־housekeep רץ פעם בדקה בפאזה אקראית. לכן רק בערך באחת מכל 8 עסקאות המטמון כבר יכיל את נר ה־M1 האחרון לפני ה־order; בשאר התיוג יחושב אחרי ה־fill. ב־shadow זה לא משנה. **לפני מעבר ל־`RANGEV_MODE=block` צריך לשנות את תזמון הרענון** — אחרת החסימה תפעל רק בערך באחד מכל 8 איתותים.
+- מחזור housekeep הוא 60 שנ׳ ועוד זמן הריצה שלו, ולכן בערך 10–20 דקות ביום יישארו בלי שורה ב־`range_live`. `HOUSEKEEP_SEC=55` סוגר את הפער (עדיין לכל היותר שורה אחת לדקה).
+
+**חזרה:** `RANGE_LIVE=0` + `RANGEV_MODE=off` ב־`.env` → restart. כששניהם כבויים אין שום קריאה ל־`range_live` ואין כתיבת עמודות `range_*`.
+
+**בדיקות:** 50 עברו (`test_filters_live.py`, `test_range_live.py`, `test_section_9.py`), כולל `covered_until` רק עד הנתונים שהתקבלו (חסד 20 שנ׳, `_LATE_BAR_GRACE`). לא נבדק מול טרמינל MT5 חי.
+
 ## ⭐ חשוב להשוואה — 2026-12-08 19:19 (שעון ישראל) — העלאה ל-VPS: timing + POLL_SEC=1 + MINTP/FAR/ATR15
 
 - הקוד ב-VPS עבר מ-`571fe39` ישירות ל-`a6ffacc` (git pull פעמיים: 571fe39→bb5ce6f→a6ffacc).

@@ -1,6 +1,6 @@
 """Pure live-entry filter helpers (no I/O).
 
-MINTP / FAR / ATR15 mid-band decisions used by open_signal.
+MINTP / FAR / ATR15 mid-band / RANGEV decisions used by open_signal.
 """
 
 from __future__ import annotations
@@ -70,3 +70,34 @@ def is_atr_mid(atr: float | None, lo: float, hi: float) -> bool | None:
         return None
     a = float(atr)
     return float(lo) < a <= float(hi)
+
+
+def range_ratio(sofar: float | None, v: float | None) -> float | None:
+    """range so far / V. None if either is missing or V <= 0."""
+    if sofar is None or v is None:
+        return None
+    v_f = float(v)
+    if v_f <= 0:
+        return None
+    return float(sofar) / v_f
+
+
+def is_rangev(ratio: float | None, lo: float, hi: float) -> bool | None:
+    """True when lo <= ratio < hi (lo included, hi excluded). None if ratio is None."""
+    if ratio is None:
+        return None
+    return float(lo) <= float(ratio) < float(hi)
+
+
+def pos_in_range(
+    price: float | None,
+    low: float | None,
+    high: float | None,
+) -> float | None:
+    """(price − low) / (high − low): 0 at the low, 1 at the high. None if the range is 0."""
+    if price is None or low is None or high is None:
+        return None
+    rng = float(high) - float(low)
+    if rng <= 0:
+        return None
+    return (float(price) - float(low)) / rng

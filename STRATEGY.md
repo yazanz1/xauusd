@@ -1,6 +1,6 @@
 # אסטרטגיית xaubot
 
-עודכן לאחרונה: 2026-12-08
+עודכן לאחרונה: 2026-12-10
 
 בוט העתקה: קורא איתותים מ-Supabase ופותח אותם בחשבון MT5 (מקומי או VPS).  
 הבוט **לא** מייצר איתותים. האיתות נוצר במקור חיצוני (טבלת `wick_strategy` — אסטרטגיית ‎+60).  
@@ -8,7 +8,7 @@ MAGIC = `260860` (נפרד מפריצה `260831`).
 במקביל הוא מחשב כל יום מסחר רמות Gann (יומי / לונדון / NY) ושומר ב-`gann_levels` — בלי לפתוח מהן עסקאות.  
 נעילת **40/30** מנוהלת **מקומית בבוט** בעמודות `bot_lock_*` — לא דרך `lock_state` של הוובהוק.  
 `active_filters()` תמיד `[]` (מודולי `bot1_filters/` לא נטענים; `STRATEGY` ב־`.env` לא משפיע).  
-פילטרי כניסה חיים נפרדים: **MINTP** / **FAR** / **ATR15** (`filters_live.py` + `atr15.py`) — ראו למטה.
+פילטרי כניסה חיים נפרדים: **MINTP** / **FAR** / **ATR15** / **RANGEV** (`filters_live.py` + `atr15.py` + `range_live.py`) — ראו למטה.
 
 ## מקור האיתות
 
@@ -46,10 +46,11 @@ MAGIC = `260860` (נפרד מפריצה `260831`).
 7. מרחק SL/TP ≥ `trade_stops_level` של הברוקר
 8. **FAR** (`FAR_MODE`, ברירת קוד `off`; VPS מומלץ `shadow`): `far_dist = d×(entry−broken_level)` (`d=+1` long / `−1` short). לצבעי `FAR_COLORS` (ברירת `london,ny`): אם `far_dist > FAR_MAX_USD` (5) ב־`block` → דילוג `far_close`. צהוב → לא נמדד (`null`). אחרי guards, לפני preopen. בלי קריאת Supabase/MT5 נוספת.
 9. **ATR15** (`ATR15_MODE`, ברירת קוד `off`; VPS מומלץ `shadow`): Wilder ATR(14) על M15 סגורים מהמטמון בלבד (`atr15.get(entry_time)`). אם `ATR15_LO < atr ≤ ATR15_HI` (13 / 18.7) ב־`block` → דילוג `atr15_mid` (מוכן, לא מופעל ב־shadow). refresh בעלייה + housekeep כשנר M15 חדש — **לא** בלולאת כניסות/ניהול. ערך חסר → לא חוסם.
-10. `preopen_check` (`PREOPEN_CHECK=1`, מצב `PREOPEN_MODE=block|shadow`): רענון השורה + M1 מ־`entry_time+5m` (כולל נר הדקה הנוכחית). דילוג סופי אם Pine כבר closed / נגע SL / TP / עבר את נעילת 30% אחרי נגיעה ב־40%. אם נגע ב־40% והמחיר עדיין בצד הרווח → פתיחה עם SL=30% ו־`bot_lock_state=locked`; אם `lock30` קרוב למחיר מ־`min_stop_distance` → פתיחה עם הסטופ המקורי ו־`manage_lock` בסבב הבא. ב־`shadow` רק לוג. `copied_at` רק בדילוג סופי / פילטר / גיל / פתיחה מוצלחת — דחיית slip או `max_open` משאירה null ל־retry.
-11. אם `DRY_RUN=1` — רק כתיבת מה היה נפתח ל-`mt5_error`, בלי פקודה ל-MT5
+10. **RANGEV** (`RANGEV_MODE`, ברירת קוד `shadow`): `ratio = range_sofar / V` בסגירת נר האיתות (`entry_time` + 5 דק׳), מהמטמון של `range_live` בלבד. אם `RANGEV_LO ≤ ratio < RANGEV_HI` (0.75 / 1.25) ב־`block` → דילוג סופי `rangev ratio=..` עם עמודות `range_*`. אם המטמון עוד לא מגיע לסגירת הנר → לא חוסם, והחישוב נעשה אחרי ה־fill. בלי קריאת Supabase/MT5 לפני `order_send`.
+11. `preopen_check` (`PREOPEN_CHECK=1`, מצב `PREOPEN_MODE=block|shadow`): רענון השורה + M1 מ־`entry_time+5m` (כולל נר הדקה הנוכחית). דילוג סופי אם Pine כבר closed / נגע SL / TP / עבר את נעילת 30% אחרי נגיעה ב־40%. אם נגע ב־40% והמחיר עדיין בצד הרווח → פתיחה עם SL=30% ו־`bot_lock_state=locked`; אם `lock30` קרוב למחיר מ־`min_stop_distance` → פתיחה עם הסטופ המקורי ו־`manage_lock` בסבב הבא. ב־`shadow` רק לוג. `copied_at` רק בדילוג סופי / פילטר / גיל / פתיחה מוצלחת — דחיית slip או `max_open` משאירה null ל־retry.
+12. אם `DRY_RUN=1` — רק כתיבת מה היה נפתח ל-`mt5_error`, בלי פקודה ל-MT5
 
-אחרי מילוי (באותו payload עם `bot_filled_at`): `tp_dist`, `far_dist`, `shadow_far`, `atr15`, `shadow_atr15`. אם ATR היה None לפני send — מותר `atr15.refresh` פעם אחת אחרי fill. ב־`shadow`: לוג `ShadowFilter` + `bot_events` `shadow_filter` רק לשורות שנפתחו.
+אחרי מילוי (באותו payload עם `bot_filled_at`): `tp_dist`, `far_dist`, `shadow_far`, `atr15`, `shadow_atr15`, וגם תיוג הטווח `range_server_day` / `range_calc_at` / `range_day_high` / `range_day_low` / `range_sofar` / `range_v` / `range_atr_d` / `range_adr_d` / `range_ratio` / `range_on` / `range_ib` / `shadow_rangev`. אם ATR היה None לפני send — מותר `atr15.refresh` פעם אחת אחרי fill; אותו דבר ל־`range_live.refresh_intraday` אם המטמון לא הגיע לסגירת נר האיתות. ב־`shadow`: לוג `ShadowFilter` + `bot_events` `shadow_filter` רק לשורות שנפתחו.
 
 פתיחה חיה (`DRY_RUN=0`):
 1. claim על `copied_at` (רק אם עוד null) — מונע כפילות
@@ -62,6 +63,13 @@ MAGIC = `260860` (נפרד מפריצה `260831`).
 ## פילטרים
 
 **חיים (`filters_live.py` / `atr15.py`):** MINTP / FAR / ATR15 — מצבי `off|shadow|block` (ברירת קוד לכל MODE היא `off`). אין I/O לפני `order_send` מעבר ל־guards הקיימים; ATR מהמטמון בלבד.
+
+**RANGEV + `range_live` (`range_live.py`):** טווח יומי חי מנתוני MT5 של הברוקר. יום = יום שרת (00:00 שרת = 17:00 ניו יורק).
+- `V = min(atr_d, adr_d)`: Wilder ATR(14) ו־ADR(14) על נרות D1 סגורים שלפני היום (נר עם high−low ≤ 1.0 לא נספר). נטען בעלייה ובמעבר יום שרת.
+- מטמון M1 מצטבר ליום השרת (נרות סגורים בלבד): high / low, ON (עד 16:30 שרת), IB (16:30–17:30 שרת; null לפני 17:30).
+- `RANGE_LIVE=1` (ברירת מחדל): housekeep כותב שורה לדקה לטבלת `range_live` (upsert לפי `ts`).
+- `RANGEV_MODE=shadow` (ברירת מחדל): `would_block` כאשר `RANGEV_LO ≤ range_sofar / V < RANGEV_HI` (0.75 / 1.25). רק רישום.
+- חזרה: `RANGE_LIVE=0` + `RANGEV_MODE=off` → אין שום קריאה ל־`range_live` ואין עמודות `range_*`.
 
 **`bot1_filters/`:** `active_filters()` מחזיר תמיד `[]` — מודולים בדיסק לשימוש עתידי / היסטוריה, ולא נטענים.
 
@@ -110,7 +118,7 @@ MAGIC = `260860` (נפרד מפריצה `260831`).
 
 ## Heartbeat + watchdog + לוג
 
-סריקת **כניסות** כל `POLL_SEC` (ברירת מחדל **1** שנ׳); **ניהול** (נעילה / `PINE_EXIT_SYNC` / סנכרון) כל `MANAGE_SEC` (ברירת מחדל 1). סבב ניהול מניב לבדיקת כניסות אם הגיע tick. **Housekeep** (Gann / `gold_statics` / orphans) כל `HOUSEKEEP_SEC` (ברירת מחדל 60), גם בלי פוזיציה. במנוחה — שאילתת אותות + housekeep לפי הטיימר.  
+סריקת **כניסות** כל `POLL_SEC` (ברירת מחדל **1** שנ׳); **ניהול** (נעילה / `PINE_EXIT_SYNC` / סנכרון) כל `MANAGE_SEC` (ברירת מחדל 1). סבב ניהול מניב לבדיקת כניסות אם הגיע tick. **Housekeep** (atr15 / `range_live` / Gann / `gold_statics` / orphans) כל `HOUSEKEEP_SEC` (ברירת מחדל 60), גם בלי פוזיציה. במנוחה — שאילתת אותות + housekeep לפי הטיימר.  
 אחרי סבב הבוט כותב `heartbeat.txt` (חותמת UTC).  
 `watchdog.ps1` בודק כל ~30 שניות: אם אין תהליך / הדופק ישן מ־90 שניות — מפעיל MT5 (אם צריך) ו־`python bot.py` מחדש.  
 בשורת restart: `age=<sec>` ו־`StaleSec`; גם שורת `restart` ל־`bot_events` (אם יש מפתח ב־`.env`).  
@@ -183,6 +191,7 @@ python bot.py
 יומן העלאות מפורט ל־VPS (תאריך + מה השתנה): [VPS_UPDATES.md](VPS_UPDATES.md).  
 ⭐ חשוב להשוואה: cutover ל־wick 40/30 + `bot_lock_*` (2026-11-22); וגם 50/30→40/35 (2026-09-12).
 
+- **2026-12-10** — `range_live.py`: טווח יומי חי מ־MT5 (יום שרת, `V=min(ATR14, ADR14)` על D1, ON / IB) → שורה לדקה ב־`range_live` (`RANGE_LIVE=1`); תיוג `range_*` לכל עסקה שנפתחה; פילטר RANGEV (`shadow`, `0.75 ≤ range_sofar/V < 1.25`) אחרי ATR15 ולפני preopen, מהמטמון בלבד (חישוב אחרי fill אם המטמון לא מעודכן). בלי שינוי slip/lot/נעילה/יציאה/סדר הבדיקות; בלי Supabase/MT5 לפני `order_send`.
 - **2026-12-07** — `POLL_SEC=1` + `MANAGE_SEC=1` + `HOUSEKEEP_SEC=60`; `TIMING_LOG` + עמודות `bot_*_at` (כתיבה אחרי fill / עם skip); `mt5_disconnect`/`reconnect`; 10018 בלי retry. בלי שינוי slip/לוט/40/30.
 - **2026-11-27** — סעיף 9: `safe_close` מטפל ב־10029 כ־`frozen_retry` (בלי `mt5_error`). לוג עמיד ב־`logs/bot.log` + `bot_events` (תור/`put_nowait`/insert 5s); watchdog stderr מתוארך + `age=`/`StaleSec`. Timeout אמיתי רק ל־Supabase; MT5 — מדידת משך + WARNING בלי threads. `Slow cycle`; `Resume open trades`. בלי שינוי slip/לימיט/40/30/לוט.
 - **2026-12-08** — פילטרי כניסה חיים: MINTP (`block`, ≤$5 TP) לפני slip; FAR (`shadow`, >$5 מ־`broken_level` ל־london/ny); ATR15 (`shadow`, mid-band 13–18.7 Wilder M15 מהמטמון). עמודות `tp_dist`/`far_dist`/`shadow_far`/`atr15`/`shadow_atr15`. בלי שינוי slip/lot/נעילה/יציאה; בלי Supabase/MT5 לפני `order_send`.
