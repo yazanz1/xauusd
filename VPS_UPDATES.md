@@ -20,7 +20,7 @@
 
 ## 2026-12-16 — m5_bars (רישום נרות M5 של הברוקר)
 
-- Commit: _(אחרי commit)_
+- Commit: `ba051a3` (מקומי; טרם נדחף)
 - מודול `m5_bars.py`: שלב housekeep אחרי `range_live` כותב נרות M5 **סגורים** לטבלת `m5_bars` (upsert לפי `bar_utc`). רישום בלבד — אין שינוי בפתיחה / נעילה / יציאה.
 - חלון ראשון 48 שעות; אחר כך מהנר האחרון בזיכרון −10 דק׳. המרת זמן כמו `m1_bars_since` (`server_utc_offset`).
 - **`.env`:** `M5_BARS_LOG=1` (ברירת מחדל בקוד). SQL: `sql/m5_bars_16-12.sql` (Claude מריץ לפני restart).
