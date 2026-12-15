@@ -1,6 +1,6 @@
 # Memory — xaubot
 
-עודכן לאחרונה: 2026-12-10 (range_live + RANGEV shadow)
+עודכן לאחרונה: 2026-12-16 (PINE_LOCK_SYNC)
 
 זה קובץ הזיכרון החי של האסטרטגיה. בכל שיפור — לעדכן כאן **ואת** `STRATEGY.md`.
 
@@ -18,7 +18,7 @@
 - ברירת מחדל `DRY_RUN=0` — מסחר חי (לבדיקה: `DRY_RUN=1` ולוודא `mt5_error` עם "DRY_RUN would …")
 - הגנות: `MAX_AGE_SEC=180` (תקרה), סליפג׳ `min(MAX_SLIP_USD=1.5, MAX_SLIP_STOP_FRAC=0.20 × |entry−stop|)`, `MAX_OPEN=6`, claim על `copied_at`
 - אחרי מילוי: `mt5_ticket` + `mt5_fill_price` + `bot_lock_state=none` + `orig_stop` + `tp_dist`/`far_dist`/`shadow_far`/`atr15`/`shadow_atr15` + תיוג טווח `range_*`/`shadow_rangev` (לא דורסים `entry`). ShadowFilter → לוג + `bot_events` רק על שורות שנפתחו
-- נעילה **40/30** על `bot_lock_*` בלבד: זיהוי M1 מ־`entry_time+5m` (לא `copied_at`); `set_sl` באותו poll; אם מחיר כבר עבר 30% → סגירה בשוק כ־lock (לא דילוג/retry); retry רק כש־min_dist דוחה ועדיין בצד הנכון
+- נעילה **40/30** על `bot_lock_*`: זיהוי M1 מ־`entry_time+5m` ראשון; אם לא נגע ו־`PINE_LOCK_SYNC=1` (ברירת מחדל) ו־webhook `lock_state=locked` → גיבוי `set_sl` ל־30% של הבוט (`bot_lock_source=pine`). אם מחיר כבר עבר 30% → סגירה בשוק כ־lock
 - לא קוראים את `stop` אחרי פתיחה לנעילה/סיווג (הוובהוק עלול לדרוס ל־lock_sl) — רק `orig_stop` / `bot_lock_sl`
 - מעקב: `mt5_ticket` + `mt5_closed_at` ריק + `date_idt` ב־7 ימים. לא לפי `status`
 - `PINE_EXIT_SYNC`: אם `status=closed` והפוזיציה עדיין פתוחה >`PINE_EXIT_SYNC_SEC` (ברירת מחדל 3) מ־`updated_at` → סגירה בשוק; `safe_close`: 10036=`already_closed`, 10029=`frozen_retry` (בלי `mt5_error`, ניסיון בסבב הבא)

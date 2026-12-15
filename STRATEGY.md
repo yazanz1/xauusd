@@ -22,7 +22,7 @@ MAGIC = `260860` (נפרד מפריצה `260831`).
 
 עמודות איתות: `direction` (`long`/`short`), `entry`, `stop`, `tp`, `status` (`open`/`closed`), `lot_mult` (ברירת מחדל 1, בין 0 ל־1 לא כולל 0).  
 עמודות ביצוע: `mt5_ticket`, `copied_at`, `mt5_error`, `mt5_fill_price`.  
-עמודות נעילה **של הבוט**: `bot_lock_state` (`none`/`pend`/`locked`), `bot_lock_sl`, `bot_lock_pend_bar_time`, `orig_stop`.  
+עמודות נעילה **של הבוט**: `bot_lock_state` (`none`/`pend`/`locked`), `bot_lock_sl`, `bot_lock_pend_bar_time`, `bot_lock_source` (`m1`/`pine`), `orig_stop`.  
 עמודות נעילה **של הוובהוק/Pine** (יומן בלבד): `lock_state`, `lock_sl`, `lock_pend_bar_time`, `stop` — הבוט לא קורא אותן ל־`set_sl`.  
 עמודות תוצאה MT5: `mt5_close_price`, `mt5_closed_at`, `mt5_profit`, `mt5_exit_reason` (יומן Pine נשאר ב־`exit` / `pips` / `usd_0_3`).
 
@@ -77,16 +77,15 @@ MAGIC = `260860` (נפרד מפריצה `260831`).
 
 ## נעילה 40/30 (מקומית בבוט, `bot_lock_*`)
 
-הוובהוק עלול לכתוב `lock_state=locked` / לעדכן `stop` — **הבוט מתעלם** מזה ל־MT5. רק `bot_lock_*`.
+בסיס לנוסחה: `entry` + `tp` **מהוובהוק** (לא `mt5_fill_price`). עמודת `stop` של הוובהוק לא משמשת ל־`set_sl`.
 
-בסיס לנוסחה: `entry` + `tp` **מהוובהוק** (לא `mt5_fill_price`).
-
-1. `bot_lock_state=none` — בכל poll בודקים נרות **M1** מ־`entry_time + 5 דקות` (כמו Pine: הנר שאחרי הכניסה). אם high/low נגע ב־40% מ־entry→tp → באותו סבב מנסים `set_sl` ל־30% (`LOCK_SL_FRAC`, ברירת מחדל 0.30).
-2. לפני `set_sl`: אם המחיר כבר עבר את רמת ה־30% (לונג `bid ≤ lockSL`, שורט `ask ≥ lockSL`) — **סגירה בשוק** כ־lock (`bot_lock_state=locked`, `mt5_exit_reason=lock`). אין "דילוג ונשארים none" במקרה הזה.
-3. אם המחיר **עדיין** בצד הנכון של ה־30% אבל הברוקר דוחה רק בגלל `min_dist` — נשארים `none` ומנסים בסבב הבא. קלאמפ ≥ `min_stop_distance × 1.2` ולא חוצה `mt5_fill_price` כשאפשר להציב SL.
-4. הצלחת `set_sl` → `bot_lock_state=locked`, `bot_lock_sl=…`. **לא** כותבים `stop` בטבלה (הוובהוק עלול לדרוס `stop`; הבוט משתמש ב־`orig_stop` / `bot_lock_sl`).
-5. `locked` — אין שינוי נוסף; TP נשאר קבוע.
-6. גיבוי: אם Pine כבר `status=closed` והפוזיציה עדיין פתוחה ב־MT5 מעל `PINE_EXIT_SYNC_SEC` (ברירת מחדל **3**) מ־`updated_at` → `PINE_EXIT_SYNC` סוגר בשוק (לא סוגר אם העסקה נפתחה לפני פחות מאותן שניות). לפני סגירה: בדיקה שהפוזיציה קיימת; `10036` / חסר = סנכרון מההיסטוריה בלי `mt5_error`.
+1. `bot_lock_state=none` — בכל poll בודקים נרות **M1** מ־`entry_time + 5 דקות` (כמו Pine: הנר שאחרי הכניסה). אם high/low נגע ב־40% מ־entry→tp → באותו סבב מנסים `set_sl` ל־30% (`LOCK_SL_FRAC`, ברירת מחדל 0.30) עם `bot_lock_source=m1`.
+2. **גיבוי Pine** (`PINE_LOCK_SYNC=1`, ברירת מחדל): אם M1 לא נגע אבל webhook `lock_state=locked` → אותה `set_sl` ל־30% של הבוט (`bot_lock_source=pine`). את `lock_sl` של Pine רק ללוג/אירוע.
+3. לפני `set_sl`: אם המחיר כבר עבר את רמת ה־30% (לונג `bid ≤ lockSL`, שורט `ask ≥ lockSL`) — **סגירה בשוק** כ־lock (`bot_lock_state=locked`, `mt5_exit_reason=lock`). אין "דילוג ונשארים none" במקרה הזה.
+4. אם המחיר **עדיין** בצד הנכון של ה־30% אבל הברוקר דוחה רק בגלל `min_dist` — נשארים `none` ומנסים בסבב הבא. קלאמפ ≥ `min_stop_distance × 1.2` ולא חוצה `mt5_fill_price` כשאפשר להציב SL.
+5. הצלחת `set_sl` → `bot_lock_state=locked`, `bot_lock_sl=…`. **לא** כותבים `stop` בטבלה (הוובהוק עלול לדרוס `stop`; הבוט משתמש ב־`orig_stop` / `bot_lock_sl`).
+6. `locked` — אין שינוי נוסף; TP נשאר קבוע.
+7. גיבוי יציאה: אם Pine כבר `status=closed` והפוזיציה עדיין פתוחה ב־MT5 מעל `PINE_EXIT_SYNC_SEC` (ברירת מחדל **3**) מ־`updated_at` → `PINE_EXIT_SYNC` סוגר בשוק (לא סוגר אם העסקה נפתחה לפני פחות מאותן שניות). לפני סגירה: בדיקה שהפוזיציה קיימת; `10036` / חסר = סנכרון מההיסטוריה בלי `mt5_error`.
 
 בעליית הבוט נרשם ללוג `stops_level` של הסימבול (points ו־$).
 
@@ -195,6 +194,7 @@ python bot.py
 - **2026-12-07** — `POLL_SEC=1` + `MANAGE_SEC=1` + `HOUSEKEEP_SEC=60`; `TIMING_LOG` + עמודות `bot_*_at` (כתיבה אחרי fill / עם skip); `mt5_disconnect`/`reconnect`; 10018 בלי retry. בלי שינוי slip/לוט/40/30.
 - **2026-11-27** — סעיף 9: `safe_close` מטפל ב־10029 כ־`frozen_retry` (בלי `mt5_error`). לוג עמיד ב־`logs/bot.log` + `bot_events` (תור/`put_nowait`/insert 5s); watchdog stderr מתוארך + `age=`/`StaleSec`. Timeout אמיתי רק ל־Supabase; MT5 — מדידת משך + WARNING בלי threads. `Slow cycle`; `Resume open trades`. בלי שינוי slip/לימיט/40/30/לוט.
 - **2026-12-08** — פילטרי כניסה חיים: MINTP (`block`, ≤$5 TP) לפני slip; FAR (`shadow`, >$5 מ־`broken_level` ל־london/ny); ATR15 (`shadow`, mid-band 13–18.7 Wilder M15 מהמטמון). עמודות `tp_dist`/`far_dist`/`shadow_far`/`atr15`/`shadow_atr15`. בלי שינוי slip/lot/נעילה/יציאה; בלי Supabase/MT5 לפני `order_send`.
+- **2026-12-16** — `PINE_LOCK_SYNC=1` (ברירת מחדל): אם M1 לא נגע ב־40% אבל webhook `lock_state=locked` → נעילה ל־30% של הבוט (`bot_lock_source=pine`); `bot_events.lock` עם `data.source`. SQL `wick_bot_lock_source.sql`.
 - **2026-11-23** — `preopen_check` לפני פתיחה (דילוג אם Pine כבר סיים / נעילה עברה; `OPEN_LOCKED` עם SL=30%, או סטופ מקורי אם `lock30` צפוף ל־stops). `copied_at` רק בהחלטה סופית / פתיחה מוצלחת; slip/`max_open` משאירים null. `m1_bars_since` כולל נר נוכחי. סגירה בטוחה (`safe_close_position`). `PINE_EXIT_SYNC_SEC` ברירת מחדל 3 מ־`updated_at`. שערי slip לא השתנו (VPS: `MAX_SLIP_STOP_FRAC=0.50`).
 - **2026-11-22** — `lot_mult`: הוובהוק שומר את השדה בכניסה (חסר → 1, אחרת תקרה 1 ורצפה 0.05). הבוט פותח `LOT_SIZE × lot_mult`. בלי השדה הלוט נשאר מלא. נעילה, סנכרון ו־`active_filters()` לא השתנו.
 - **2026-11-22** — Cutover ל־`wick_strategy` (+60): `TABLE=wick_strategy`, `MAGIC=260860`, נעילה 40/30 מיידית על M1 מ־`entry_time+5m` בעמודות `bot_lock_*` (בלי לכתוב `stop`); אם המחיר כבר עבר את ה־30% → סגירה בשוק כ־lock; `PINE_EXIT_SYNC`; `MAX_OPEN=6`. `active_filters()` תמיד `[]` (לא תלוי ב־`STRATEGY`). סליפג׳: `min(MAX_SLIP_USD, MAX_SLIP_STOP_FRAC×|entry−stop|)` (ברירות 1.5 / 0.20). לוג עלייה: `wick table=… magic=… filters=[]`.

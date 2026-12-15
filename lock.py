@@ -6,7 +6,7 @@ States: none → locked (same poll; no next-bar wait)
 - Detect 40% hit on M1 high/low from entry_time + 5 minutes (bar after entry).
 - On hit, set_sl to 30% in the same poll. Persist only `bot_lock_*` (never webhook lock_* / stop).
 - If price already past the 30% lock SL (wrong side for broker), market-close as lock.
-- Webhook may write lock_state=locked independently; manage_lock ignores those columns.
+- Webhook lock_state=locked is a fallback trigger when PINE_LOCK_SYNC=1 (still uses bot 30% SL).
 """
 
 from __future__ import annotations
@@ -32,6 +32,33 @@ def _lock_sl_frac() -> float:
         return float(raw)
     except ValueError:
         return 0.30
+
+
+def _pine_lock_sync_enabled() -> bool:
+    return os.getenv("PINE_LOCK_SYNC", "1").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _write_lock_payload(
+    update_trade: Callable[[str, dict[str, Any]], None],
+    trade_id: str,
+    payload: dict[str, Any],
+) -> bool:
+    """Write lock fields; drop bot_lock_source if the column is missing."""
+    try:
+        update_trade(trade_id, payload)
+        return True
+    except Exception:
+        if "bot_lock_source" not in payload:
+            log.exception("Could not write lock payload for %s", trade_id)
+            return False
+        slim = {k: v for k, v in payload.items() if k != "bot_lock_source"}
+        try:
+            update_trade(trade_id, slim)
+            log.debug("bot_lock_source column missing — wrote without it", exc_info=True)
+            return True
+        except Exception:
+            log.exception("Could not write lock payload for %s", trade_id)
+            return False
 
 
 # Module-level default for tests / imports; runtime uses _lock_sl_frac().
@@ -268,35 +295,39 @@ def _market_close_as_lock(
     trade_id: str,
     lock_sl: float,
     reason: str,
+    source: str = "m1",
+    pine_lock_sl: float | None = None,
 ) -> dict[str, Any]:
     if dry_run:
         log.info(
-            "DRY_RUN would market-close ticket=%s as lock (sl=%s reason=%s)",
+            "DRY_RUN would market-close ticket=%s as lock (sl=%s reason=%s source=%s)",
             ticket,
             lock_sl,
             reason,
+            source,
         )
         payload = {
             "bot_lock_state": "locked",
             "bot_lock_sl": lock_sl,
+            "bot_lock_source": source,
             "mt5_exit_reason": "lock",
         }
-        try:
-            update_trade(trade_id, payload)
-        except Exception:
+        if not _write_lock_payload(update_trade, trade_id, payload):
             log.debug("bot_lock columns missing on dry_run close", exc_info=True)
         return {**trade, **payload}
 
     log.warning(
-        "Lock past price ticket=%s — market close as lock (sl=%s reason=%s)",
+        "Lock past price ticket=%s — market close as lock (sl=%s reason=%s source=%s)",
         ticket,
         lock_sl,
         reason,
+        source,
     )
     result = mt5.safe_close_position(int(ticket))
     payload: dict[str, Any] = {
         "bot_lock_state": "locked",
         "bot_lock_sl": lock_sl,
+        "bot_lock_source": source,
         "mt5_exit_reason": "lock",
     }
     already_closed = (result.error or "") == "already_closed"
@@ -319,36 +350,39 @@ def _market_close_as_lock(
             f"lock market close failed retcode={result.retcode} "
             f"comment={result.comment!r} {result.error or ''}"
         )[:500]
-        try:
-            update_trade(trade_id, payload)
-        except Exception:
-            pass
+        _write_lock_payload(update_trade, trade_id, payload)
         return {**trade, **payload}
 
     # Missing position / 10036: do not write mt5_error; sync_trade fills close fields.
     payload["mt5_error"] = None
     if result.price is not None and not already_closed:
         payload["mt5_close_price"] = result.price
-    try:
-        update_trade(trade_id, payload)
-    except Exception:
-        log.exception("Could not write lock market-close for %s", trade_id)
+    if not _write_lock_payload(update_trade, trade_id, payload):
         return trade
 
     log.info(
-        "Locked via market close ticket=%s exit=%s already_closed=%s "
+        "Locked via market close ticket=%s exit=%s already_closed=%s source=%s "
         "(strategy lock when SL already past)",
         ticket,
         result.price,
         already_closed,
+        source,
     )
+    event_data: dict[str, Any] = {
+        "lock_sl": lock_sl,
+        "exit": result.price,
+        "reason": reason,
+        "source": source,
+    }
+    if source == "pine" and pine_lock_sl is not None:
+        event_data["pine_lock_sl"] = pine_lock_sl
     bot_events.emit(
         "INFO",
         "lock",
         f"market close ticket={ticket} already_closed={already_closed}",
         trade_id=str(trade_id),
         ticket=int(ticket),
-        data={"lock_sl": lock_sl, "exit": result.price, "reason": reason},
+        data=event_data,
     )
     return {**trade, **payload}
 
@@ -365,6 +399,8 @@ def _try_set_lock_sl(
     ticket: int,
     symbol: str,
     trade_id: str,
+    source: str = "m1",
+    pine_lock_sl: float | None = None,
 ) -> dict[str, Any]:
     tick = mt5.tick(symbol)
     bid = float(tick.bid)
@@ -380,17 +416,23 @@ def _try_set_lock_sl(
         )
         return trade
 
+    close_kw = dict(
+        update_trade=update_trade,
+        dry_run=dry_run,
+        ticket=ticket,
+        trade_id=trade_id,
+        lock_sl=raw_sl,
+        source=source,
+        pine_lock_sl=pine_lock_sl,
+    )
+
     # 40% already hit; price through 30% → market close as lock (Pine behavior).
     if _price_past_lock_sl(direction, raw_sl, bid, ask):
         return _market_close_as_lock(
             trade,
             mt5,
-            update_trade=update_trade,
-            dry_run=dry_run,
-            ticket=ticket,
-            trade_id=trade_id,
-            lock_sl=raw_sl,
             reason="bid/ask past lock_sl before set_sl",
+            **close_kw,
         )
 
     lock_sl = clamp_lock_sl_to_broker(
@@ -403,23 +445,15 @@ def _try_set_lock_sl(
         return _market_close_as_lock(
             trade,
             mt5,
-            update_trade=update_trade,
-            dry_run=dry_run,
-            ticket=ticket,
-            trade_id=trade_id,
-            lock_sl=raw_sl,
             reason="clamped long SL not below bid",
+            **close_kw,
         )
     if direction == "short" and not (lock_sl > ask):
         return _market_close_as_lock(
             trade,
             mt5,
-            update_trade=update_trade,
-            dry_run=dry_run,
-            ticket=ticket,
-            trade_id=trade_id,
-            lock_sl=raw_sl,
             reason="clamped short SL not above ask",
+            **close_kw,
         )
 
     if min_dist > 0 and gap < min_dist:
@@ -428,12 +462,8 @@ def _try_set_lock_sl(
             return _market_close_as_lock(
                 trade,
                 mt5,
-                update_trade=update_trade,
-                dry_run=dry_run,
-                ticket=ticket,
-                trade_id=trade_id,
-                lock_sl=raw_sl,
                 reason=f"gap {gap:.2f} < min_dist {min_dist:.2f} and past lock",
+                **close_kw,
             )
         log.info(
             "Skip lock set_sl ticket=%s: gap=%.2f < min_dist=%.2f "
@@ -459,28 +489,32 @@ def _try_set_lock_sl(
 
     if dry_run:
         log.info(
-            "DRY_RUN would set_sl ticket=%s → %s (price=%.2f gap=%.2f min_dist=%.2f)",
+            "DRY_RUN would set_sl ticket=%s → %s (price=%.2f gap=%.2f min_dist=%.2f source=%s)",
             ticket,
             lock_sl,
             price,
             gap,
             min_dist,
+            source,
         )
-        payload = {"bot_lock_state": "locked", "bot_lock_sl": lock_sl}
-        try:
-            update_trade(trade_id, payload)
-        except Exception:
+        payload = {
+            "bot_lock_state": "locked",
+            "bot_lock_sl": lock_sl,
+            "bot_lock_source": source,
+        }
+        if not _write_lock_payload(update_trade, trade_id, payload):
             log.debug("bot_lock columns missing on dry_run write", exc_info=True)
         return {**trade, **payload}
 
     log.info(
-        "Lock set_sl attempt ticket=%s sl=%s bid=%.2f ask=%.2f gap=%.2f min_dist=%.2f",
+        "Lock set_sl attempt ticket=%s sl=%s bid=%.2f ask=%.2f gap=%.2f min_dist=%.2f source=%s",
         ticket,
         lock_sl,
         bid,
         ask,
         gap,
         min_dist,
+        source,
     )
     result = mt5.set_sl(int(ticket), lock_sl)
     if not result.ok:
@@ -491,12 +525,8 @@ def _try_set_lock_sl(
             return _market_close_as_lock(
                 trade,
                 mt5,
-                update_trade=update_trade,
-                dry_run=dry_run,
-                ticket=ticket,
-                trade_id=trade_id,
-                lock_sl=raw_sl,
                 reason=f"set_sl rejected retcode={result.retcode}",
+                **close_kw,
             )
         log.error(
             "set_sl failed ticket=%s retcode=%s comment=%r error=%s sent_sl=%r",
@@ -524,27 +554,33 @@ def _try_set_lock_sl(
     payload = {
         "bot_lock_state": "locked",
         "bot_lock_sl": result.sl if result.sl is not None else lock_sl,
+        "bot_lock_source": source,
         "mt5_error": None,
     }
-    try:
-        update_trade(trade_id, payload)
-    except Exception:
-        log.exception("Could not write bot_lock locked for %s", trade_id)
+    if not _write_lock_payload(update_trade, trade_id, payload):
         return trade
 
     log.info(
-        "Locked ticket=%s SL→%s retcode=%s (40%% M1 hit → 30%% same poll)",
+        "Locked ticket=%s SL→%s retcode=%s source=%s",
         ticket,
         payload["bot_lock_sl"],
         result.retcode,
+        source,
     )
+    event_data: dict[str, Any] = {
+        "bot_lock_sl": payload["bot_lock_sl"],
+        "retcode": result.retcode,
+        "source": source,
+    }
+    if source == "pine" and pine_lock_sl is not None:
+        event_data["pine_lock_sl"] = pine_lock_sl
     bot_events.emit(
         "INFO",
         "lock",
         f"set_sl ticket={ticket} sl={payload['bot_lock_sl']}",
         trade_id=str(trade_id),
         ticket=int(ticket),
-        data={"bot_lock_sl": payload["bot_lock_sl"], "retcode": result.retcode},
+        data=event_data,
     )
     return {**trade, **payload}
 
@@ -609,26 +645,52 @@ def manage_lock(
         bars=bars,
         bot_m1_hit=hit,
     )
-    if not hit:
-        return trade
+    if hit:
+        log.info(
+            "LockHit ticket=%s 40%% on M1 since entry_time+5m — set_sl same poll (LOCK_SL_FRAC=%s)",
+            ticket,
+            _lock_sl_frac(),
+        )
+        return _try_set_lock_sl(
+            trade,
+            mt5,
+            update_trade=update_trade,
+            dry_run=dry_run,
+            direction=direction,
+            entry=entry,
+            tp=tp,
+            ticket=int(ticket),
+            symbol=symbol,
+            trade_id=trade_id,
+            source="m1",
+        )
 
-    log.info(
-        "LockHit ticket=%s 40%% on M1 since entry_time+5m — set_sl same poll (LOCK_SL_FRAC=%s)",
-        ticket,
-        _lock_sl_frac(),
-    )
-    return _try_set_lock_sl(
-        trade,
-        mt5,
-        update_trade=update_trade,
-        dry_run=dry_run,
-        direction=direction,
-        entry=entry,
-        tp=tp,
-        ticket=int(ticket),
-        symbol=symbol,
-        trade_id=trade_id,
-    )
+    if _pine_lock_sync_enabled() and (trade.get("lock_state") or "").lower() == "locked":
+        pine_sl = _to_float(trade.get("lock_sl"))
+        bot_sl = lock_sl_price(direction, entry, tp)
+        log.info(
+            "LockFromPine ticket=%s trade=%s pine_lock_sl=%s bot_lock_sl=%s",
+            ticket,
+            trade_id,
+            pine_sl,
+            bot_sl,
+        )
+        return _try_set_lock_sl(
+            trade,
+            mt5,
+            update_trade=update_trade,
+            dry_run=dry_run,
+            direction=direction,
+            entry=entry,
+            tp=tp,
+            ticket=int(ticket),
+            symbol=symbol,
+            trade_id=trade_id,
+            source="pine",
+            pine_lock_sl=pine_sl,
+        )
+
+    return trade
 
 
 def resolve_exit_reason(
