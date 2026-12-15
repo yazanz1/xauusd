@@ -36,13 +36,15 @@ def resolve_server_utc_offset(
     utc_now: datetime,
     cached: timedelta | None,
     *,
+    prev_tick_time: int | None = None,
     fresh_seconds: int = 120,
 ) -> tuple[timedelta, bool]:
     """Broker server clock minus UTC, as a whole number of hours.
 
     `tick_time` is server time stored as a unix-shaped integer (not UTC).
-    A fresh tick matches `utc_now` under exactly one whole-hour offset.
-    A stale tick (weekend) does not — caller keeps `cached`.
+    Fresh only when `tick_time` **increased** since `prev_tick_time` **and** the
+    tick matches `utc_now` under a whole-hour offset within `fresh_seconds`.
+    An unchanged (or first-seen) tick is always stale — caller keeps `cached`.
     """
     utc_ts = utc_now.timestamp()
     best_err: float | None = None
@@ -52,7 +54,9 @@ def resolve_server_utc_offset(
         if best_err is None or err < best_err:
             best_err = err
             best_hours = hours
-    if best_err is not None and best_err <= fresh_seconds:
+    matched = best_err is not None and best_err <= fresh_seconds
+    increased = prev_tick_time is not None and int(tick_time) > int(prev_tick_time)
+    if matched and increased:
         return timedelta(hours=best_hours), True
     if cached is not None:
         return cached, False
@@ -174,6 +178,9 @@ class MT5Client:
         self.magic = magic
         self.deviation = deviation
         self._server_utc_offset = _load_server_offset()
+        # Per-symbol: last tick.time seen, and pending offset awaiting 3 fresh confirms.
+        self._last_tick_time: dict[str, int] = {}
+        self._offset_pending: dict[str, tuple[timedelta, int]] = {}
 
     @classmethod
     def from_env(cls, *, magic: int = 0, deviation: int = 30) -> MT5Client:
@@ -399,28 +406,66 @@ class MT5Client:
         return tick
 
     def server_utc_offset(self, symbol: str) -> timedelta:
-        """Server clock minus UTC. Fresh ticks update the cache; stale ticks reuse it."""
+        """Server clock minus UTC. Fresh ticks may update the cache; stale ticks reuse it.
+
+        A new offset (≠ cache) is accepted only after 3 consecutive fresh observations
+        of the same value. Unaccepted values are never written to disk.
+        """
         tick = self.tick(symbol)
+        tick_time = int(tick.time)
+        prev = self._last_tick_time.get(symbol)
         offset, fresh = resolve_server_utc_offset(
-            int(tick.time),
+            tick_time,
             datetime.now(timezone.utc),
             self._server_utc_offset,
+            prev_tick_time=prev,
         )
-        if fresh:
-            if offset != self._server_utc_offset:
-                log.info("Server UTC offset %s hours", int(offset.total_seconds() // 3600))
-            self._server_utc_offset = offset
+        self._last_tick_time[symbol] = tick_time
+
+        if not fresh:
+            if prev is not None and tick_time == prev:
+                log.debug(
+                    "Server UTC offset change rejected (stale tick) symbol=%s tick_time=%s",
+                    symbol,
+                    tick_time,
+                )
+            if self._server_utc_offset is not None:
+                return self._server_utc_offset
+            log.warning(
+                "Stale tick for %s and no cached offset — deal times left as UTC", symbol
+            )
+            return timedelta(0)
+
+        # Fresh match: same as cache → keep / reaffirm; clear any pending change.
+        if self._server_utc_offset is not None and offset == self._server_utc_offset:
+            self._offset_pending.pop(symbol, None)
             _save_server_offset(offset)
             return offset
-        if self._server_utc_offset is not None:
+
+        # Fresh match for a *new* offset — need 3 consecutive confirms.
+        pending = self._offset_pending.get(symbol)
+        if pending is not None and pending[0] == offset:
+            count = pending[1] + 1
+        else:
+            count = 1
+        if count < 3:
+            self._offset_pending[symbol] = (offset, count)
             log.debug(
-                "Stale tick for %s — using cached server UTC offset %s hours",
+                "Server UTC offset change rejected (pending %s/3) symbol=%s hours=%s",
+                count,
                 symbol,
-                int(self._server_utc_offset.total_seconds() // 3600),
+                int(offset.total_seconds() // 3600),
             )
-            return self._server_utc_offset
-        log.warning("Stale tick for %s and no cached offset — deal times left as UTC", symbol)
-        return timedelta(0)
+            if self._server_utc_offset is not None:
+                return self._server_utc_offset
+            return timedelta(0)
+
+        self._offset_pending.pop(symbol, None)
+        hours = int(offset.total_seconds() // 3600)
+        log.info("Server UTC offset %s hours", hours)
+        self._server_utc_offset = offset
+        _save_server_offset(offset)
+        return offset
 
     def deal_time_to_utc(self, deal_time: int, symbol: str) -> datetime:
         """Convert an MT5 deal.time (server clock) to UTC."""

@@ -67,6 +67,8 @@ class _Intraday:
 _offset: timedelta | None = None
 _daily: _Daily | None = None
 _intra = _Intraday()
+# last_bar_utc of the last snapshot that was returned (skip write when unchanged).
+_last_emitted_bar_utc: datetime | None = None
 
 
 def _aware_utc(value: datetime) -> datetime:
@@ -77,15 +79,16 @@ def _aware_utc(value: datetime) -> datetime:
 
 def reset() -> None:
     """Drop every cache (tests / server offset change)."""
-    global _offset, _daily, _intra
+    global _offset, _daily, _intra, _last_emitted_bar_utc
     _offset = None
     _daily = None
     _intra = _Intraday()
+    _last_emitted_bar_utc = None
 
 
 def _resolve_offset(mt5: Any, symbol: str) -> timedelta | None:
     """Server clock minus UTC. Falls back to the last good value; None if never known."""
-    global _offset, _daily, _intra
+    global _offset, _daily, _intra, _last_emitted_bar_utc
     off: Any = None
     try:
         off = mt5.server_utc_offset(symbol)
@@ -98,6 +101,7 @@ def _resolve_offset(mt5: Any, symbol: str) -> timedelta | None:
         log.info("range_live: server offset changed %s -> %s, caches reset", _offset, off)
         _daily = None
         _intra = _Intraday()
+        _last_emitted_bar_utc = None
     _offset = off
     return off
 
@@ -364,6 +368,7 @@ def _r4(value: float | None) -> float | None:
 
 
 def _snapshot(mt5: Any, symbol: str, now_utc: datetime | None) -> dict[str, Any] | None:
+    global _last_emitted_bar_utc
     now = _aware_utc(now_utc or datetime.now(timezone.utc))
     ts = now.replace(second=0, microsecond=0)
     if _intra.covered_until is None or _intra.covered_until < ts:
@@ -372,6 +377,9 @@ def _snapshot(mt5: Any, symbol: str, now_utc: datetime | None) -> dict[str, Any]
     if st.covered_until is None or st.covered_until < ts:
         return None
     if st.day is None or st.day_high is None or st.day_low is None or st.last_bar_utc is None:
+        return None
+    # No new closed M1 bar since the last returned row → nothing to write.
+    if _last_emitted_bar_utc is not None and st.last_bar_utc == _last_emitted_bar_utc:
         return None
 
     sofar = st.day_high - st.day_low
@@ -388,6 +396,7 @@ def _snapshot(mt5: Any, symbol: str, now_utc: datetime | None) -> dict[str, Any]
         and st.ib_low is not None
     ):
         ib_range = st.ib_high - st.ib_low
+    _last_emitted_bar_utc = st.last_bar_utc
     return {
         "ts": ts.isoformat(),
         "server_day": st.day.isoformat(),
