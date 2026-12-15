@@ -91,6 +91,19 @@ class TestOffsetConfirm(unittest.TestCase):
         save.assert_not_called()
         self.assertEqual(self.client._server_utc_offset, timedelta(hours=2))
 
+    def test_empty_cache_accepts_first_fresh(self) -> None:
+        """No cached offset + one fresh +2 tick → accept and save immediately."""
+        self.client._server_utc_offset = None
+        base_utc = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+        t0 = int((base_utc + timedelta(hours=2)).timestamp()) - 5
+        self.client._last_tick_time["XAUUSD"] = t0
+        save = MagicMock()
+        now = base_utc + timedelta(seconds=1)
+        tt = int((now + timedelta(hours=2)).timestamp())
+        self.assertEqual(self._call(tt, now, save), timedelta(hours=2))
+        save.assert_called_once_with(timedelta(hours=2))
+        self.assertEqual(self.client._server_utc_offset, timedelta(hours=2))
+
 
 class TestNoRowWithoutNewBar(unittest.TestCase):
     def test_snapshot_none_when_last_bar_unchanged(self) -> None:

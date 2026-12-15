@@ -408,8 +408,9 @@ class MT5Client:
     def server_utc_offset(self, symbol: str) -> timedelta:
         """Server clock minus UTC. Fresh ticks may update the cache; stale ticks reuse it.
 
-        A new offset (≠ cache) is accepted only after 3 consecutive fresh observations
-        of the same value. Unaccepted values are never written to disk.
+        Empty cache: first fresh match is accepted immediately.
+        Replacing an existing cache needs 3 consecutive fresh observations of the
+        same new value. Unaccepted values are never written to disk.
         """
         tick = self.tick(symbol)
         tick_time = int(tick.time)
@@ -442,7 +443,16 @@ class MT5Client:
             _save_server_offset(offset)
             return offset
 
-        # Fresh match for a *new* offset — need 3 consecutive confirms.
+        # No cache yet → accept the first fresh match immediately.
+        if self._server_utc_offset is None:
+            self._offset_pending.pop(symbol, None)
+            hours = int(offset.total_seconds() // 3600)
+            log.info("Server UTC offset %s hours", hours)
+            self._server_utc_offset = offset
+            _save_server_offset(offset)
+            return offset
+
+        # Replacing an existing cache — need 3 consecutive confirms.
         pending = self._offset_pending.get(symbol)
         if pending is not None and pending[0] == offset:
             count = pending[1] + 1
@@ -456,9 +466,7 @@ class MT5Client:
                 symbol,
                 int(offset.total_seconds() // 3600),
             )
-            if self._server_utc_offset is not None:
-                return self._server_utc_offset
-            return timedelta(0)
+            return self._server_utc_offset
 
         self._offset_pending.pop(symbol, None)
         hours = int(offset.total_seconds() // 3600)
