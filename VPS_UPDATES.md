@@ -20,7 +20,7 @@
 
 ## ⭐ חשוב להשוואה — 2026-12-16 — PINE_LOCK_SYNC (גיבוי נעילה לפי webhook)
 
-- Commit: _(אחרי commit)_
+- Commit: `3ef911b` (מקומי; טרם נדחף)
 - כש־M1 של הברוקר לא נגע ב־40% אבל Pine כתב `lock_state=locked`, הבוט נועל בכל זאת ל־30% (`lock_sl_price` של הבוט) אם `PINE_LOCK_SYNC=1` (ברירת מחדל).
 - `bot_lock_source` = `m1` | `pine` (SQL `sql/wick_bot_lock_source.sql`); ב־`bot_events` kind=`lock` → `data.source` (+ `pine_lock_sl` כשמקור pine).
 - FeedGap (3.4) נשאר לפני הגיבוי; הזיהוי M1 / נוסחת 40/30 / `_try_set_lock_sl` ללא שינוי לוגיקה.
