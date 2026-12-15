@@ -9,7 +9,8 @@ This project copies `wick_strategy` (+60) signals from Supabase (`pcieshmxxwplao
 
 Current rules (2026-12-16):
 
-- Poll new entries every `POLL_SEC` seconds (default **1**). Manage lock/sync every `MANAGE_SEC` (default **1**), yielding to entry checks if due. Idle: only the pending-signals query. Housekeep (atr15 on new M15 + range_live + gann/statics/orphans) every `HOUSEKEEP_SEC` (default **60**), always.
+- Poll new entries every `POLL_SEC` seconds (default **1**). Manage lock/sync every `MANAGE_SEC` (default **1**), yielding to entry checks if due. Idle: only the pending-signals query. Housekeep (atr15 on new M15 + range_live + m5_bars + gann/statics/orphans) every `HOUSEKEEP_SEC` (default **60**), always.
+- `m5_bars.py` (`M5_BARS_LOG` default 1): housekeep after `range_live` upserts closed broker M5 bars to `m5_bars` (log-only for offline G1/G2). UTC via `server_utc_offset` like `m1_bars_since`. No entry-path I/O. Rollback: `M5_BARS_LOG=0`.
 - Startup log: `wick table=wick_strategy magic=260860 filters=[]` plus `===== Bot start … commit=… =====` (includes mintp/far/atr15/range_live/rangev modes) and `Resume open trades: N`. atr15.refresh + range_live refresh_daily/refresh_intraday on startup.
 - New signal = `status=open`, `mt5_ticket` null, and `copied_at` null. Market order only: long=BUY, short=SELL.
 - `TABLE=wick_strategy`, `MAGIC=260860` (breakout was gold_trades / 260831 — recover from git history if needed).

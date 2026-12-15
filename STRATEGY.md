@@ -71,6 +71,8 @@ MAGIC = `260860` (נפרד מפריצה `260831`).
 - `RANGEV_MODE=shadow` (ברירת מחדל): `would_block` כאשר `RANGEV_LO ≤ range_sofar / V < RANGEV_HI` (0.75 / 1.25). רק רישום.
 - חזרה: `RANGE_LIVE=0` + `RANGEV_MODE=off` → אין שום קריאה ל־`range_live` ואין עמודות `range_*`.
 
+**`m5_bars` (רישום בלבד):** housekeep אחרי `range_live` כותב נרות M5 סגורים של הברוקר לטבלת `m5_bars` (`M5_BARS_LOG=1`, ברירת מחדל). המרה UTC כמו `m1_bars_since`. אין שינוי בפתיחה/ניהול/יציאה. חזרה: `M5_BARS_LOG=0`.
+
 **`bot1_filters/`:** `active_filters()` מחזיר תמיד `[]` — מודולים בדיסק לשימוש עתידי / היסטוריה, ולא נטענים.
 
 תיעוד/מעקב עסקאות נשאר ב־UTC; Gann לפי `Asia/Jerusalem`.
@@ -117,7 +119,7 @@ MAGIC = `260860` (נפרד מפריצה `260831`).
 
 ## Heartbeat + watchdog + לוג
 
-סריקת **כניסות** כל `POLL_SEC` (ברירת מחדל **1** שנ׳); **ניהול** (נעילה / `PINE_EXIT_SYNC` / סנכרון) כל `MANAGE_SEC` (ברירת מחדל 1). סבב ניהול מניב לבדיקת כניסות אם הגיע tick. **Housekeep** (atr15 / `range_live` / Gann / `gold_statics` / orphans) כל `HOUSEKEEP_SEC` (ברירת מחדל 60), גם בלי פוזיציה. במנוחה — שאילתת אותות + housekeep לפי הטיימר.  
+סריקת **כניסות** כל `POLL_SEC` (ברירת מחדל **1** שנ׳); **ניהול** (נעילה / `PINE_EXIT_SYNC` / סנכרון) כל `MANAGE_SEC` (ברירת מחדל 1). סבב ניהול מניב לבדיקת כניסות אם הגיע tick. **Housekeep** (atr15 / `range_live` / `m5_bars` / Gann / `gold_statics` / orphans) כל `HOUSEKEEP_SEC` (ברירת מחדל 60), גם בלי פוזיציה. במנוחה — שאילתת אותות + housekeep לפי הטיימר.  
 אחרי סבב הבוט כותב `heartbeat.txt` (חותמת UTC).  
 `watchdog.ps1` בודק כל ~30 שניות: אם אין תהליך / הדופק ישן מ־90 שניות — מפעיל MT5 (אם צריך) ו־`python bot.py` מחדש.  
 בשורת restart: `age=<sec>` ו־`StaleSec`; גם שורת `restart` ל־`bot_events` (אם יש מפתח ב־`.env`).  
@@ -194,6 +196,7 @@ python bot.py
 - **2026-12-07** — `POLL_SEC=1` + `MANAGE_SEC=1` + `HOUSEKEEP_SEC=60`; `TIMING_LOG` + עמודות `bot_*_at` (כתיבה אחרי fill / עם skip); `mt5_disconnect`/`reconnect`; 10018 בלי retry. בלי שינוי slip/לוט/40/30.
 - **2026-11-27** — סעיף 9: `safe_close` מטפל ב־10029 כ־`frozen_retry` (בלי `mt5_error`). לוג עמיד ב־`logs/bot.log` + `bot_events` (תור/`put_nowait`/insert 5s); watchdog stderr מתוארך + `age=`/`StaleSec`. Timeout אמיתי רק ל־Supabase; MT5 — מדידת משך + WARNING בלי threads. `Slow cycle`; `Resume open trades`. בלי שינוי slip/לימיט/40/30/לוט.
 - **2026-12-08** — פילטרי כניסה חיים: MINTP (`block`, ≤$5 TP) לפני slip; FAR (`shadow`, >$5 מ־`broken_level` ל־london/ny); ATR15 (`shadow`, mid-band 13–18.7 Wilder M15 מהמטמון). עמודות `tp_dist`/`far_dist`/`shadow_far`/`atr15`/`shadow_atr15`. בלי שינוי slip/lot/נעילה/יציאה; בלי Supabase/MT5 לפני `order_send`.
+- **2026-12-16** — `m5_bars`: housekeep (אחרי `range_live`) כותב נרות M5 סגורים לטבלת `m5_bars` (`M5_BARS_LOG=1`). רישום בלבד — בלי שינוי פתיחה/נעילה/יציאה. SQL `m5_bars_16-12.sql`. חזרה: `M5_BARS_LOG=0`.
 - **2026-12-16** — `PINE_LOCK_SYNC=1` (ברירת מחדל): אם M1 לא נגע ב־40% אבל webhook `lock_state=locked` → נעילה ל־30% של הבוט (`bot_lock_source=pine`); `bot_events.lock` עם `data.source`. SQL `wick_bot_lock_source.sql`.
 - **2026-11-23** — `preopen_check` לפני פתיחה (דילוג אם Pine כבר סיים / נעילה עברה; `OPEN_LOCKED` עם SL=30%, או סטופ מקורי אם `lock30` צפוף ל־stops). `copied_at` רק בהחלטה סופית / פתיחה מוצלחת; slip/`max_open` משאירים null. `m1_bars_since` כולל נר נוכחי. סגירה בטוחה (`safe_close_position`). `PINE_EXIT_SYNC_SEC` ברירת מחדל 3 מ־`updated_at`. שערי slip לא השתנו (VPS: `MAX_SLIP_STOP_FRAC=0.50`).
 - **2026-11-22** — `lot_mult`: הוובהוק שומר את השדה בכניסה (חסר → 1, אחרת תקרה 1 ורצפה 0.05). הבוט פותח `LOT_SIZE × lot_mult`. בלי השדה הלוט נשאר מלא. נעילה, סנכרון ו־`active_filters()` לא השתנו.

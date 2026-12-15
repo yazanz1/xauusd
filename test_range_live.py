@@ -543,6 +543,7 @@ def test_housekeep_continues_when_range_step_fails():
     with (
         _env(),
         patch.object(bot, "run_range_live_step", side_effect=RuntimeError("supabase down")),
+        patch.object(bot.m5_bars, "step"),
         patch.object(bot, "sync_gann_levels") as gann,
         patch.object(bot, "sync_daily_statics"),
         patch.object(bot, "check_orphans") as orphans,

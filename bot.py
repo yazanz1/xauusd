@@ -23,6 +23,7 @@ from supabase import Client, ClientOptions, create_client
 import atr15
 import bot_events
 import filters_live
+import m5_bars
 import range_live
 from bot1_filters import active_filters, run_filters
 from gann import sync_gann_levels
@@ -1718,6 +1719,21 @@ def run_housekeep_cycle(
         run_range_live_step(db, mt5)
     except Exception:
         log.exception("range_live housekeep failed")
+
+    step("m5_bars")
+    try:
+        symbol = os.getenv("MT5_SYMBOL", "XAUUSD")
+        m5_bars.step(
+            lambda name, rows: _sb_call(
+                name,
+                lambda: db.table("m5_bars").upsert(rows, on_conflict="bar_utc").execute(),
+            ),
+            mt5,
+            symbol,
+            utcnow(),
+        )
+    except Exception:
+        log.exception("m5_bars housekeep failed")
 
     step("gann")
     try:

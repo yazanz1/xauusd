@@ -1,6 +1,6 @@
 # Memory — xaubot
 
-עודכן לאחרונה: 2026-12-16 (PINE_LOCK_SYNC)
+עודכן לאחרונה: 2026-12-16 (m5_bars)
 
 זה קובץ הזיכרון החי של האסטרטגיה. בכל שיפור — לעדכן כאן **ואת** `STRATEGY.md`.
 
@@ -10,7 +10,8 @@
 - `active_filters()` תמיד `[]` (`STRATEGY` ב־`.env` לא משפיע). פילטרים חיים: **MINTP** `block` (≤`MINTP_USD=5`), **FAR** `shadow` (`FAR_MAX_USD=5`, `london,ny`), **ATR15** `shadow` (mid `13–18.7` Wilder M15 מהמטמון). ברירת MODE בקוד = `off`. אין I/O נוסף לפני `order_send`.
 - **RANGEV** `shadow` (ברירת קוד `shadow`): `would_block` כאשר `0.75 ≤ range_sofar / V < 1.25` בסגירת נר האיתות (`entry_time`+5 דק׳); אחרי ATR15, לפני preopen; מהמטמון של `range_live.py` בלבד, ואם המטמון לא מעודכן — חישוב אחרי fill. `V = min(ATR14, ADR14)` על D1 סגורים; יום = יום שרת
 - `range_live` (`RANGE_LIVE=1`, ברירת מחדל): housekeep כותב שורה לדקה לטבלת `range_live` (high/low/טווח/V/ON/IB/atr15). חזרה מלאה: `RANGE_LIVE=0` + `RANGEV_MODE=off`
-- סריקת כניסות כל `POLL_SEC` (ברירת מחדל **1** שנ׳); ניהול נעילה/sync כל `MANAGE_SEC` (ברירת מחדל 1); housekeeping (atr15 refresh על נר M15 חדש + range_live + gann/statics/orphans) כל `HOUSEKEEP_SEC` (ברירת מחדל 60). לוג עלייה: `wick table=…` + `Bot start` (כולל mintp/far/atr15/range_live/rangev) + `Resume open trades: N`
+- `m5_bars` (`M5_BARS_LOG=1`, ברירת מחדל): housekeep אחרי `range_live` כותב נרות M5 סגורים לטבלת `m5_bars` (רישום בלבד ל־G1/G2). חזרה: `M5_BARS_LOG=0`
+- סריקת כניסות כל `POLL_SEC` (ברירת מחדל **1** שנ׳); ניהול נעילה/sync כל `MANAGE_SEC` (ברירת מחדל 1); housekeeping (atr15 + range_live + m5_bars + gann/statics/orphans) כל `HOUSEKEEP_SEC` (ברירת מחדל 60). לוג עלייה: `wick table=…` + `Bot start` (כולל mintp/far/atr15/range_live/rangev) + `Resume open trades: N`
 - איתות חדש: `open` + אין `mt5_ticket` + אין `copied_at`
 - כניסה בשוק: long=BUY, short=SELL עם SL/TP מהשורה
 - נפח: `LOT_SIZE × lot_mult` (חסר / לא תקין / 0 → 1; תקרה 1, רצפה 0.05). `LOT_SIZE` ב־`.env` לא משתנה
