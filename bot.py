@@ -581,13 +581,129 @@ def slip_ok(
     side: str,
     signal_entry: float | None,
     max_slip: float,
-) -> tuple[bool, float, float]:
+) -> tuple[bool, float, float, float, float]:
+    """Return (ok, live, slip, bid, ask). One tick — bid/ask kept for FeedGap after send."""
     tick = mt5.tick(symbol)
-    live = float(tick.ask if side == "buy" else tick.bid)
+    bid = float(tick.bid)
+    ask = float(tick.ask)
+    live = ask if side == "buy" else bid
     if signal_entry is None or max_slip <= 0:
-        return True, live, 0.0
+        return True, live, 0.0, bid, ask
     slip = abs(live - signal_entry)
-    return slip <= max_slip, live, slip
+    return slip <= max_slip, live, slip, bid, ask
+
+
+def _feedgap_sg(direction: str) -> float:
+    return 1.0 if direction == "long" else -1.0
+
+
+def _feedgap_exit_level(
+    trade: dict[str, Any],
+    *,
+    exit_price: float,
+    tol: float = 0.05,
+) -> tuple[str, float | None]:
+    """Which journal level the broker close matches within tol. gap uses that price."""
+    candidates: list[tuple[str, float | None]] = [
+        ("orig_stop", to_float(trade.get("orig_stop"))),
+        ("tp", to_float(trade.get("tp"))),
+        ("bot_lock_sl", to_float(trade.get("bot_lock_sl"))),
+    ]
+    for name, price in candidates:
+        if price is not None and abs(exit_price - price) <= tol:
+            return name, price
+    return "market", None
+
+
+def _emit_feedgap_entry(
+    *,
+    trade_id: str,
+    direction: str,
+    pine_entry: float | None,
+    bid: float,
+    ask: float,
+    entry_time: Any,
+    ticket: int | None = None,
+) -> None:
+    """Log-only FeedGap phase=entry. Never raises."""
+    try:
+        if pine_entry is None:
+            return
+        sg = _feedgap_sg(direction)
+        mid = (bid + ask) / 2.0
+        gap_mid = sg * (mid - pine_entry)
+        spread = ask - bid
+        age_s = None
+        et = parse_ts(entry_time)
+        if et is not None:
+            age_s = round((utcnow() - (et + timedelta(minutes=5))).total_seconds(), 1)
+        msg = (
+            f"FeedGap trade={trade_id} phase=entry pine_entry={pine_entry} "
+            f"bid={bid} ask={ask} spread={spread} gap_mid={gap_mid} age_s={age_s}"
+        )
+        log.info(msg)
+        bot_events.emit(
+            "INFO",
+            "feed_gap",
+            msg,
+            trade_id=str(trade_id),
+            ticket=ticket,
+            data={
+                "phase": "entry",
+                "pine_entry": pine_entry,
+                "bid": bid,
+                "ask": ask,
+                "spread": spread,
+                "gap_mid": gap_mid,
+                "age_s": age_s,
+            },
+        )
+    except Exception:
+        log.debug("FeedGap entry log failed", exc_info=True)
+
+
+def _emit_feedgap_exit(
+    trade: dict[str, Any],
+    *,
+    mt5_reason: str,
+    mt5_close: float,
+    exit_reason: str,
+    ticket: int | None = None,
+) -> None:
+    """Log-only FeedGap phase=exit. Never raises."""
+    try:
+        trade_id = str(trade.get("id") or "")
+        direction = (trade.get("direction") or "").lower()
+        sg = _feedgap_sg(direction) if direction in ("long", "short") else 1.0
+        level, level_price = _feedgap_exit_level(trade, exit_price=mt5_close)
+        gap_level = None if level_price is None else sg * (mt5_close - level_price)
+        pine_status = trade.get("status")
+        pine_reason = trade.get("exit_reason")
+        msg = (
+            f"FeedGap trade={trade_id} phase=exit mt5_reason={mt5_reason} "
+            f"mt5_close={mt5_close} pine_status={pine_status} pine_reason={pine_reason} "
+            f"level={level} gap_level={gap_level}"
+        )
+        log.info(msg)
+        bot_events.emit(
+            "INFO",
+            "feed_gap",
+            msg,
+            trade_id=trade_id or None,
+            ticket=ticket,
+            data={
+                "phase": "exit",
+                "mt5_reason": mt5_reason,
+                "mt5_close": mt5_close,
+                "pine_status": pine_status,
+                "pine_reason": pine_reason,
+                "level": level,
+                "gap_level": gap_level,
+                "mt5_exit_reason": exit_reason,
+            },
+        )
+    except Exception:
+        log.debug("FeedGap exit log failed", exc_info=True)
 
 
 def stops_distance_ok(mt5: MT5Client, symbol: str, side: str, price: float, sl: float, tp: float) -> bool:
@@ -770,7 +886,9 @@ def open_signal(
 
     side = "buy" if direction == "long" else "sell"
     max_slip = slip_cap(signal_entry, stop, max_slip_usd, slip_stop_frac)
-    ok_slip, live, slip = slip_ok(mt5, symbol, side, signal_entry, max_slip)
+    ok_slip, live, slip, feed_bid, feed_ask = slip_ok(
+        mt5, symbol, side, signal_entry, max_slip
+    )
     if not ok_slip:
         update_trade(
             db,
@@ -1031,6 +1149,17 @@ def open_signal(
     )
     if timing is not None:
         timing.order_ms += (time.monotonic() - t_ord) * 1000.0
+
+    # FeedGap entry: tick from slip_ok (before send); log after order_send returns.
+    _emit_feedgap_entry(
+        trade_id=str(trade_id),
+        direction=direction,
+        pine_entry=signal_entry,
+        bid=feed_bid,
+        ask=feed_ask,
+        entry_time=trade.get("entry_time"),
+        ticket=int(result.ticket) if result.ticket else None,
+    )
 
     def _fail_payload(base: dict[str, Any]) -> dict[str, Any]:
         out = _attach_bot_seen(trade, base, seen_at)
@@ -1461,6 +1590,13 @@ def sync_trade(
             "mt5_exit_reason": exit_reason,
             "closed_at": payload["mt5_closed_at"],
         },
+    )
+    _emit_feedgap_exit(
+        trade,
+        mt5_reason=mt5_reason,
+        mt5_close=exit_price,
+        exit_reason=exit_reason,
+        ticket=ticket,
     )
 
 

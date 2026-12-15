@@ -126,6 +126,8 @@ def _lock_scan_start(trade: dict[str, Any]) -> datetime:
 
 # One diagnostic log per trade id for M1 window alignment (UTC).
 _m1_scan_logged: set[str] = set()
+# FeedGap phase=lock: one event per trade when Pine locked and bot still none.
+_feedgap_lock_logged: set[str] = set()
 
 
 def _m1_hit_40(
@@ -135,7 +137,8 @@ def _m1_hit_40(
     entry: float,
     tp: float,
     trade: dict[str, Any],
-) -> bool:
+) -> tuple[bool, list]:
+    """Return (hit_40%, M1 bars used). Bars reused for FeedGap — no second fetch."""
     since = _lock_scan_start(trade)
     bars = mt5.m1_bars_since(symbol, since)
     trade_id = str(trade.get("id") or "")
@@ -159,13 +162,93 @@ def _m1_hit_40(
                 since.isoformat(),
             )
     if not bars:
-        return False
+        return False, []
     for bar in bars:
         high = float(bar["high"])
         low = float(bar["low"])
         if hit_lock_level(direction, entry, tp, high, low):
-            return True
-    return False
+            return True, bars
+    return False, bars
+
+
+def _trig40(direction: str, entry: float, tp: float) -> float:
+    sg = 1.0 if direction == "long" else -1.0
+    return entry + sg * LOCK_HIT_FRAC * abs(tp - entry)
+
+
+def _broker_best_from_bars(direction: str, bars: list) -> float | None:
+    if not bars:
+        return None
+    if direction == "long":
+        return max(float(b["high"]) for b in bars)
+    return min(float(b["low"]) for b in bars)
+
+
+def _emit_feedgap_lock(
+    trade: dict[str, Any],
+    mt5: MT5Client,
+    *,
+    symbol: str,
+    direction: str,
+    entry: float,
+    tp: float,
+    bars: list,
+    bot_m1_hit: bool,
+) -> None:
+    """Log-only FeedGap phase=lock when Pine locked and bot still none. Once per trade."""
+    try:
+        trade_id = str(trade.get("id") or "")
+        if not trade_id:
+            return
+        if (trade.get("lock_state") or "").lower() != "locked":
+            return
+        if (trade.get("bot_lock_state") or "none").lower() != "none":
+            return
+        if trade_id in _feedgap_lock_logged:
+            return
+        _feedgap_lock_logged.add(trade_id)
+
+        sg = 1.0 if direction == "long" else -1.0
+        trig40 = _trig40(direction, entry, tp)
+        broker_best = _broker_best_from_bars(direction, bars)
+        reach = None if broker_best is None else sg * (broker_best - trig40)
+        bid = ask = None
+        try:
+            tick = mt5.tick(symbol)
+            bid = float(tick.bid)
+            ask = float(tick.ask)
+        except Exception:
+            log.debug("FeedGap lock tick failed", exc_info=True)
+        pine_lock_sl = _to_float(trade.get("lock_sl"))
+        pine_exit_at = trade.get("exit_time")
+        hit_i = 1 if bot_m1_hit else 0
+        msg = (
+            f"FeedGap trade={trade_id} phase=lock trig40={trig40} "
+            f"broker_best={broker_best} reach={reach} bid={bid} ask={ask} "
+            f"pine_lock_sl={pine_lock_sl} pine_exit_at={pine_exit_at} bot_m1_hit={hit_i}"
+        )
+        log.info(msg)
+        ticket = trade.get("mt5_ticket")
+        bot_events.emit(
+            "INFO",
+            "feed_gap",
+            msg,
+            trade_id=trade_id,
+            ticket=int(ticket) if ticket is not None else None,
+            data={
+                "phase": "lock",
+                "trig40": trig40,
+                "broker_best": broker_best,
+                "reach": reach,
+                "bid": bid,
+                "ask": ask,
+                "pine_lock_sl": pine_lock_sl,
+                "pine_exit_at": pine_exit_at,
+                "bot_m1_hit": hit_i,
+            },
+        )
+    except Exception:
+        log.debug("FeedGap lock log failed", exc_info=True)
 
 
 def _price_past_lock_sl(direction: str, lock_sl: float, bid: float, ask: float) -> bool:
@@ -514,7 +597,19 @@ def manage_lock(
     if state != "none":
         state = "none"
 
-    if not _m1_hit_40(mt5, symbol, direction, entry, tp, trade):
+    hit, bars = _m1_hit_40(mt5, symbol, direction, entry, tp, trade)
+    # FeedGap before any 3.12 pine-lock fallback (log only; does not change return).
+    _emit_feedgap_lock(
+        trade,
+        mt5,
+        symbol=symbol,
+        direction=direction,
+        entry=entry,
+        tp=tp,
+        bars=bars,
+        bot_m1_hit=hit,
+    )
+    if not hit:
         return trade
 
     log.info(
