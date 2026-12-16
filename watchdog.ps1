@@ -1,5 +1,6 @@
 ﻿# Watchdog for xaubot — restart bot (and MT5 if needed) when heartbeat is stale.
 # Run: powershell -ExecutionPolicy Bypass -File .\watchdog.ps1
+# Test emit only: powershell -ExecutionPolicy Bypass -File .\watchdog.ps1 -TestEmit
 # Schedule: Task Scheduler AtLogOn only (MT5 needs an interactive session).
 #
 # VPS-only overrides (gitignored): create watchdog.local.ps1 next to this file, e.g.
@@ -10,6 +11,10 @@
 # Do NOT put Redirect*/Start-Process logic in local — those live here as defaults.
 # Bot file log: logs/bot.log (TimedRotatingFileHandler). stderr here is crash-only.
 
+param(
+    [switch]$TestEmit
+)
+
 $BotDir = if ($PSScriptRoot) { $PSScriptRoot } else { "C:\bots\xauusd" }
 # Full path required: relative "bot.py" broke process detection (multiple bots).
 $EntryScript = Join-Path $BotDir "bot.py"
@@ -19,6 +24,7 @@ $CheckEverySec = 30
 $LogFile = Join-Path $BotDir "watchdog.log"
 $LogsDir = Join-Path $BotDir "logs"
 $StderrRetainDays = 14
+$WatchdogUserAgent = "xaubot-watchdog/1.0"
 
 $EnvFile = Join-Path $BotDir ".env"
 $Mt5Path = $null
@@ -101,24 +107,45 @@ function Cleanup-OldStderr {
         }
 }
 
-function Emit-BotEventRestart([double]$ageSec) {
-    if (-not $SupabaseUrl -or -not $SupabaseKey) { return }
+function Emit-BotEventRestart {
+    param(
+        [Parameter(Mandatory = $true)][string]$Reason,
+        [string]$Level = "WARNING",
+        [hashtable]$Data = @{},
+        [string]$Msg = "",
+        [switch]$ThrowOnError
+    )
+    if (-not $SupabaseUrl -or -not $SupabaseKey) {
+        if ($ThrowOnError) { throw "SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing in .env" }
+        return $false
+    }
     $uri = ($SupabaseUrl.TrimEnd('/') + "/rest/v1/bot_events")
+    $payloadData = @{ reason = $Reason }
+    foreach ($key in $Data.Keys) {
+        $payloadData[$key] = $Data[$key]
+    }
+    if (-not $Msg) {
+        $Msg = ("restart reason={0}" -f $Reason)
+    }
     $body = @{
-        level = "WARNING"
+        level = $Level
         kind  = "restart"
-        msg   = ("heartbeat stale age={0}s StaleSec={1}" -f $ageSec, $StaleSec)
-        data  = @{ age = $ageSec; StaleSec = $StaleSec }
-    } | ConvertTo-Json -Compress
+        msg   = $Msg
+        data  = $payloadData
+    } | ConvertTo-Json -Compress -Depth 5
     try {
         Invoke-RestMethod -Method Post -Uri $uri -Body $body -ContentType "application/json" `
+            -UserAgent $WatchdogUserAgent `
             -Headers @{
-                apikey           = $SupabaseKey
-                Authorization    = "Bearer $SupabaseKey"
-                Prefer           = "return=minimal"
+                apikey        = $SupabaseKey
+                Authorization = "Bearer $SupabaseKey"
+                Prefer        = "return=minimal"
             } -TimeoutSec 5 | Out-Null
+        return $true
     } catch {
+        if ($ThrowOnError) { throw }
         Write-Log "bot_events restart emit failed: $_"
+        return $false
     }
 }
 
@@ -186,7 +213,9 @@ function Restart-Bot {
     $ageTxt = if ($null -eq $age) { "missing" } else { "$age" }
     Write-Log "Heartbeat stale or missing — restarting bot age=${ageTxt}s StaleSec=$StaleSec"
     $ageNum = if ($null -eq $age) { [double]$StaleSec } else { [double]$age }
-    Emit-BotEventRestart $ageNum
+    Emit-BotEventRestart -Reason "heartbeat_stale" -Level "WARNING" `
+        -Msg ("heartbeat stale age={0}s StaleSec={1}" -f $ageNum, $StaleSec) `
+        -Data @{ age = $ageNum; StaleSec = $StaleSec } | Out-Null
 
     # Preserve any leftover fixed-name err log from older watchdog versions.
     Ensure-LogsDir
@@ -201,6 +230,36 @@ function Restart-Bot {
     Start-Bot
 }
 
+function Start-BotAfterProcessMissing {
+    $age = Get-HeartbeatAgeSec
+    $ageTxt = if ($null -eq $age) { "missing" } else { "$age" }
+    Write-Log "Bot process missing — starting (age=${ageTxt})"
+    $data = @{ }
+    if ($null -ne $age) {
+        $data["last_heartbeat_age"] = [double]$age
+    } else {
+        $data["last_heartbeat_age"] = $null
+    }
+    # exit_code only when known; process already gone → leave null
+    $data["exit_code"] = $null
+    Emit-BotEventRestart -Reason "process_missing" -Level "WARNING" `
+        -Msg ("Bot process missing age={0}" -f $ageTxt) `
+        -Data $data | Out-Null
+    Start-Bot
+}
+
+if ($TestEmit) {
+    try {
+        # data.reason=test via -Reason; no bot process touched
+        Emit-BotEventRestart -Reason "test" -Level "INFO" -Msg "TestEmit" -ThrowOnError | Out-Null
+        Write-Host "TestEmit ok"
+        exit 0
+    } catch {
+        Write-Host ("TestEmit failed: {0}" -f $_)
+        exit 1
+    }
+}
+
 Write-Log "Watchdog started. bot=$BotDir entry=$EntryScript stale=${StaleSec}s python=$Python"
 Start-Bot
 
@@ -208,7 +267,9 @@ while ($true) {
     try {
         $procs = @(Get-BotProcesses)
         $fresh = Test-HeartbeatFresh
-        if ($procs.Count -eq 0 -or -not $fresh) {
+        if ($procs.Count -eq 0) {
+            Start-BotAfterProcessMissing
+        } elseif (-not $fresh) {
             Restart-Bot
         } else {
             Write-Log "OK pids=$($procs.ProcessId -join ',') heartbeat_fresh=$fresh"
