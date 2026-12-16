@@ -17,14 +17,15 @@ Legend: ✅ done · 🧪 deployed, being measured · ⏳ ready, not deployed · 
 | R1 | Supabase: table `range_live` + 12 `range_*` columns on `wick_strategy` | Claude | ✅ 10.12 (migration `range_live_10_12`) | — |
 | R2 | `range_live.py` + RANGEV shadow in the bot | Cursor → Yazan | ✅ written 10.12 (48 tests pass, replay of 3.12 matched; not committed) | — |
 | R3 | Review the diff (read-only) | Claude | ✅ 10.12 approved; one small fix recommended (covered_until) | commit the listed files only |
-| R4 | Deploy to VPS (`RANGE_LIVE=1`, `RANGEV_MODE=shadow`, `HOUSEKEEP_SEC=55`) + acceptance checks | Yazan + Claude | ⏳ | commit, push, pull on VPS, restart |
-| M0 | Broker M1 export 1.11.2026 → today | Yazan | ✍️ | export from MT5, upload to the project |
-| M1 | Build the training dataset (backtest v3.2 + v3.5 + live trades) | Claude | ✍️ | can start now on the 14-month backtest |
-| M2 | Train + walk-forward validation, acceptance test | Claude | ⏸ | after M1 |
-| M3 | Daily offline scoring of live trades (shadow, no bot change) | Claude | ⏸ | only if M2 passes |
+| R4 | Deploy to VPS (`RANGE_LIVE=1`, `RANGEV_MODE=shadow`, `HOUSEKEEP_SEC=55`) + acceptance checks | Yazan + Claude | 🧪 live 10.12 19:51 IL, commit `52c1a4e` (code `5181851`) | daily check; RANGEV decision after 4 weeks |
+| M0 | Broker M1 export 1.11.2026 → today | Yazan | ✅ 10.12 (`gold data/XAUUSD_M1_202610260100_202612092357.csv`, to 9.12) | re-export from 10.12 in a few days |
+| M1 | Build the training dataset (backtest v3.2 + v3.5 + live trades) | Claude | ✅ 10.12 (`botML/data`: v3.2, v3.5, live 1,053) | — |
+| M2 | Train + walk-forward validation, acceptance test | Claude | ⛔ 10.12 failed (AUC 0.51–0.53; `botML/reports/m2_report_10-12.md`) | retry only with new information (4–6 weeks of live tags, calendar, slip/lock data) |
+| M3 | Daily offline scoring of live trades (shadow, no bot change) | Claude | ⏸ paused (M2 failed) | — |
 | M4 | Retrain with 3–4 weeks of live data; decide | Claude + Yazan | ⏸ | ~4 weeks after M3 |
 | M5 | `ml_score.py` in the bot (shadow column first) | Cursor → Yazan | ⏸ | only if M4 passes |
 | M6 | Monthly retrain cycle | Claude | ⏸ | after M5 |
+| S1 | Loser subgroups B / C / D from decision trees (`botML/reports/segments_summary.md`) | Claude | ✅ 10.12; tracked daily on live (`daily_segments.py`) | spec + Cursor prompt for shadow B/C/D in the bot (pending Yazan) |
 
 ---
 
@@ -215,3 +216,7 @@ both halves; model file `ml_models/model_<date>.json`; a list of 20 test vectors
 |---|---|
 | 10.12.2026 | Plan opened. R1 done (SQL applied). R2 prompt ready. Evidence for RANGEV: spec section 2. |
 | 10.12.2026 | R2 done by Cursor (D1 lookback 70 days instead of 45: V within 0.68$ of full history). R3 review: approved. Notes: pre-order cache hit only ~1 in 8 signals (bot sees signals ~8 s after bar close, housekeep is once a minute) — fine for shadow, must change before RANGEV block; covered_until fix; HOUSEKEEP_SEC=55. |
+| 10.12.2026 19:51 | R4 deployed. First checks: start event commit=52c1a4e, range_live=1, rangev_mode=shadow, housekeep_sec=55. range_live rows every minute. First 2 trades (yellow + NY short, 17:45 UTC bar) tagged: range_sofar 127.99, V 105.312 (v3.5 Pine note 105.9), ratio 1.215 → shadow_rangev=true. |
+| 10.12.2026 20:10 | M1 backtest datasets built in `botML/` (README = column dictionary): v3.2 10,743 trades, v3.5 8,108, 36 core + 109 extended features, labels y_*. V recomputed exactly like range_live (10.12: 105.312 = bot). Live builder ready, waiting for the export. |
+| 10.12.2026 20:30 | M1 live dataset built (1,053 trades). M2 run: trees + logistic, core (live-computable) and full features, win/lose and R targets, walk-forward and leave-one-month-out, half lot on bottom 15–25%. **Failed acceptance**: AUC 0.51–0.53; the 'worst' 20% were net profitable in 14 of 16 combinations; R model +3K on v3.2 but −9/−10K on v3.5; live check inconsistent. Top feature in both versions: range_ratio (supports the RANGEV shadow). ML paused; range_live + RANGEV continue. |
+| 10.12.2026 20:50 | Decision-tree subgroups (depth 3, ≥150 trades/leaf, trained on one half, tested on the other, both versions). Loser groups that hold everywhere: B (stop ≤ 11.1$ & yday body ≤ 0.92 ATR & after 18:50), C (TP/ATR15 ≤ 0.66 & FAR/ATR15 > 0.67), D (ATR15 ≤ 34.8 & TP/V ≤ 0.048 & FAR > 7.77$). Blocking all three: v3.2 62.7K→73.5K (+17%), v3.5 104.8K→119.6K (+14%), 10–11/14 months better, DD unchanged. Upper bound (found on the same 14 months). Added to the daily status (B, C, D, all three vs base, Pine + MT5, v3.2 + v3.5). |

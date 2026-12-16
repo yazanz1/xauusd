@@ -151,3 +151,8 @@ PreOpen trade=<id> result=<OK|OPEN_LOCKED|SKIP_*> t0_srv=<..> n_bars=<..> hi=<..
 1. סגירה מסונכרנת כשהמחיר צמוד ל-SL: אין `mt5_error`, ושדות הסגירה נרשמים מההיסטוריה.
 2. restart לבוט: שורות הלוג מלפני ה-restart נשארות (בקובץ, או בקובץ ששמו שונה).
 3. סימולציה של Supabase שלא עונה: יש `WARNING` של timeout, הסבב ממשיך, ואין restart של ה-watchdog.
+
+---
+
+## 9.5 תיקוני watchdog אחרי ההעלאה (27.11.2026)
+הועבר למפרט נפרד: `specs/pending/watchdog_bot_events_user_agent.md`. סעיפים 1–9.4 בוצעו ועלו ל-VPS (commit `571fe39`).
