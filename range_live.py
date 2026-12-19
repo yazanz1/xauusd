@@ -12,6 +12,7 @@ wrapped, the exception is logged and the caller gets None.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Any
@@ -36,6 +37,8 @@ _LATE_BAR_GRACE = timedelta(seconds=20)
 # Server minute-of-day. 16:30 server = 09:30 New York, 17:30 server = 10:30 New York.
 ON_END_MIN = 990
 IB_END_MIN = 1050
+# No range_live row if the last closed M1 bar is older than this (market closed / stale).
+RANGE_STALE_MIN = int(os.getenv("RANGE_STALE_MIN", "10"))
 
 
 @dataclass
@@ -69,6 +72,8 @@ _daily: _Daily | None = None
 _intra = _Intraday()
 # last_bar_utc of the last snapshot that was returned (skip write when unchanged).
 _last_emitted_bar_utc: datetime | None = None
+# True while snapshot is skipping writes because there is no fresh M1 bar.
+_stale: bool = False
 
 
 def _aware_utc(value: datetime) -> datetime:
@@ -79,11 +84,12 @@ def _aware_utc(value: datetime) -> datetime:
 
 def reset() -> None:
     """Drop every cache (tests / server offset change)."""
-    global _offset, _daily, _intra, _last_emitted_bar_utc
+    global _offset, _daily, _intra, _last_emitted_bar_utc, _stale
     _offset = None
     _daily = None
     _intra = _Intraday()
     _last_emitted_bar_utc = None
+    _stale = False
 
 
 def _resolve_offset(mt5: Any, symbol: str) -> timedelta | None:
@@ -368,7 +374,7 @@ def _r4(value: float | None) -> float | None:
 
 
 def _snapshot(mt5: Any, symbol: str, now_utc: datetime | None) -> dict[str, Any] | None:
-    global _last_emitted_bar_utc
+    global _last_emitted_bar_utc, _stale
     now = _aware_utc(now_utc or datetime.now(timezone.utc))
     ts = now.replace(second=0, microsecond=0)
     if _intra.covered_until is None or _intra.covered_until < ts:
@@ -378,6 +384,25 @@ def _snapshot(mt5: Any, symbol: str, now_utc: datetime | None) -> dict[str, Any]
         return None
     if st.day is None or st.day_high is None or st.day_low is None or st.last_bar_utc is None:
         return None
+    # Direct guard: never write a row without a fresh closed M1 bar (weekend / daily break).
+    last_close = st.last_bar_utc + M1
+    stale_age = now - last_close
+    if stale_age > timedelta(minutes=RANGE_STALE_MIN):
+        if not _stale:
+            n = int(stale_age.total_seconds() // 60)
+            log.info(
+                "range_live: no fresh M1 bar for %s min (last_bar=%sZ) — market closed/stale, not writing",
+                n,
+                st.last_bar_utc.strftime("%H:%M"),
+            )
+            _stale = True
+        return None
+    if _stale:
+        log.info(
+            "range_live: fresh bars again (last_bar=%sZ) — writing resumed",
+            st.last_bar_utc.strftime("%H:%M"),
+        )
+        _stale = False
     # No new closed M1 bar since the last returned row → nothing to write.
     if _last_emitted_bar_utc is not None and st.last_bar_utc == _last_emitted_bar_utc:
         return None

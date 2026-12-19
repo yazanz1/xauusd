@@ -350,10 +350,15 @@ def test_lookup_cost_is_small():
 
 
 def on_ib_bars() -> list[dict]:
+    # Fillers keep last_bar fresh at the 17:29 / 17:30 snapshots (stale guard).
+    # High/low stay inside the IB extremes so ON / IB / day_high stay unchanged.
+    fillers = [m1(DAY, 16, m, 4040, 4030) for m in range(31, 60)]
+    fillers += [m1(DAY, 17, m, 4040, 4030) for m in range(0, 29)]
     return [
         m1(DAY, 10, 0, 4010, 4000),  # ON
         m1(DAY, 16, 29, 4020, 4005),  # ON (last minute before 16:30) → ON = 4020 - 4000
         m1(DAY, 16, 30, 4050, 4030),  # IB (first minute)
+        *fillers,
         m1(DAY, 17, 29, 4040, 4025),  # IB (last minute) → IB = 4050 - 4025
         m1(DAY, 17, 30, 4100, 4090),  # neither
     ]
@@ -430,6 +435,105 @@ def test_snapshot_has_exactly_the_range_live_columns():
         "ib_range": None,
         "atr15": 15.123,
     }
+
+
+# ---------------------------------------------------------------- stale / market closed
+
+
+def _stale_log_lines(caplog, needle: str) -> list[str]:
+    return [r.message for r in caplog.records if needle in r.message]
+
+
+def test_snapshot_writes_when_last_bar_is_one_minute_old():
+    off = 2
+    mt5 = FakeMT5(off, m1_bars=ten_bars())
+    # 10:05:20 server: last closed bar is 10:04 (close at 10:05) → about 20s old.
+    now = srv_to_utc(DAY, 10, 5, off, 20)
+    snap = range_live.snapshot(mt5, "XAUUSD", now)
+    assert snap is not None
+    assert snap["last_bar_utc"] == srv_to_utc(DAY, 10, 4, off).isoformat()
+
+
+def test_snapshot_none_when_last_bar_is_eleven_minutes_old(caplog):
+    off = 2
+    last_open = srv_to_utc(DAY, 10, 4, off)
+    mt5 = FakeMT5(off, m1_bars=ten_bars()[:5])  # 10:00..10:04
+    # Close of 10:04 is 10:05; 11 min later → 10:16, plus late-bar grace so coverage is claimed.
+    stale_now = last_open + timedelta(minutes=12, seconds=25)
+    with caplog.at_level(logging.INFO, logger="xaubot.range_live"):
+        assert range_live.snapshot(mt5, "XAUUSD", stale_now) is None
+    stale_lines = _stale_log_lines(caplog, "market closed/stale, not writing")
+    assert len(stale_lines) == 1
+
+
+def test_thirty_stale_snapshots_log_once(caplog):
+    off = 2
+    mt5 = FakeMT5(off, m1_bars=ten_bars()[:5])
+    stale_now = srv_to_utc(DAY, 10, 4, off) + timedelta(minutes=12, seconds=25)
+    with caplog.at_level(logging.INFO, logger="xaubot.range_live"):
+        for i in range(30):
+            assert range_live.snapshot(mt5, "XAUUSD", stale_now + timedelta(seconds=i)) is None
+    assert len(_stale_log_lines(caplog, "market closed/stale, not writing")) == 1
+
+
+def test_fresh_bar_after_stale_resumes_writing(caplog):
+    off = 2
+    bars = ten_bars()[:5]
+    mt5 = FakeMT5(off, m1_bars=bars)
+    stale_now = srv_to_utc(DAY, 10, 4, off) + timedelta(minutes=12, seconds=25)
+    with caplog.at_level(logging.INFO, logger="xaubot.range_live"):
+        assert range_live.snapshot(mt5, "XAUUSD", stale_now) is None
+        # Later minute: new closed bars arrive (through 10:09) so last_bar is fresh again.
+        mt5.m1_bars = ten_bars()
+        fresh_now = stale_now + timedelta(minutes=1)
+        snap = range_live.snapshot(mt5, "XAUUSD", fresh_now)
+    assert snap is not None
+    assert snap["last_bar_utc"] == srv_to_utc(DAY, 10, 9, off).isoformat()
+    assert len(_stale_log_lines(caplog, "writing resumed")) == 1
+
+
+def test_weekend_offset_jump_writes_no_row():
+    """Frozen Friday bars; offset +1h re-labels last_bar_utc; Saturday now is still stale."""
+    fri = date(2026, 12, 18)
+    off = 2
+    bars = [
+        m1(fri, 23, 54, 3658.5, 3657.5, c=3658.01),
+        m1(fri, 23, 55, 3658.2, 3657.4, c=3658.00),
+        m1(fri, 23, 56, 3658.1, 3657.3, c=3657.95),
+    ]
+    mt5 = FakeMT5(off, m1_bars=bars, ignore_window=True)
+    friday_now = srv_to_utc(fri, 23, 57, off, 20)
+    snap = range_live.snapshot(mt5, "XAUUSD", friday_now)
+    assert snap is not None
+    assert snap["last_bar_utc"] == srv_to_utc(fri, 23, 56, off).isoformat()
+
+    saturday = datetime(2026, 12, 19, 10, 0, 25, tzinfo=UTC)
+    assert range_live.snapshot(mt5, "XAUUSD", saturday) is None
+
+    mt5.off = timedelta(hours=off + 1)  # frozen tick made the offset jump +1h
+    assert range_live.snapshot(mt5, "XAUUSD", saturday) is None
+
+
+def test_range_stale_min_env_blocks_after_six_minutes(caplog):
+    off = 2
+    mt5 = FakeMT5(off, m1_bars=ten_bars()[:5])
+    last_close = srv_to_utc(DAY, 10, 5, off)  # close of the 10:04 bar
+    with (
+        patch.object(range_live, "RANGE_STALE_MIN", 5),
+        caplog.at_level(logging.INFO, logger="xaubot.range_live"),
+    ):
+        # Under 5 min after close (plus late-bar grace): still writes.
+        assert (
+            range_live.snapshot(mt5, "XAUUSD", last_close + timedelta(minutes=4, seconds=25))
+            is not None
+        )
+        range_live.reset()
+        # 6 min after close: blocked.
+        assert (
+            range_live.snapshot(mt5, "XAUUSD", last_close + timedelta(minutes=6, seconds=25))
+            is None
+        )
+    assert len(_stale_log_lines(caplog, "market closed/stale, not writing")) == 1
 
 
 # ---------------------------------------------------------------- failures never raise
